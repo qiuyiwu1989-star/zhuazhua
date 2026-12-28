@@ -75,24 +75,25 @@ struct LineView: View {
                         Label("更早", systemImage: "chevron.left")
                     }
                     .disabled(line.scroll >= CGFloat(max(0, line.items.count - line.visibleCount)) * Layout.spacing)
-                    Button { CaptureDrawer.shared.show() } label: { Label("搜索与整理", systemImage: "magnifyingglass") }
+                    Button { CaptureDrawer.shared.show() } label: { Label("资料库", systemImage: "books.vertical") }
                     }.frame(width: 200)
                     Rectangle().fill(Color.white.opacity(0.18)).frame(width: 1, height: 24)
                     HStack(spacing: 7) {
                         Image(systemName: "plus").font(.system(size: 23, weight: .medium))
-                        Text("拖入图片").font(.system(size: 12, weight: .semibold))
+                        Text(importer.isDragging ? "松开收进爪爪" : "添加素材")
+                            .font(.system(size: 12, weight: .semibold))
                     }
                     .frame(width: 114, height: 42)
                     .foregroundStyle(.white)
                     .background(Color(red: 0.30, green: 0.35, blue: 0.86), in: RoundedRectangle(cornerRadius: 12))
                     .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.white.opacity(0.22)))
                     .overlay(CaptureDrop())
-                    .help("拖入图片或文字 · 单击添加 · 双击上传剪贴板图片")
+                    .help("单击添加图片或文字 · 拖入可保存到本机 · 双击同步剪贴板图片")
                     .background(GeometryReader { g in Color.clear.preference(key: HitRectsKey.self, value: [dropID: g.frame(in: .named("line"))]) })
                     Rectangle().fill(Color.white.opacity(0.18)).frame(width: 1, height: 24)
                     HStack(spacing: 12) {
-                    Button { CaptureWaterfall.shared.show() } label: { Label("展开", systemImage: "chevron.down") }
-                        .help("展开全部采集，瀑布流浏览")
+                    Button { CaptureWaterfall.shared.show() } label: { Label("图片墙", systemImage: "square.grid.2x2") }
+                        .help("浏览图片和批量整理")
                     Button { withAnimation(.easeOut(duration: 0.2)) { line.scroll(by: -Layout.spacing * CGFloat(line.visibleCount)) } } label: {
                         Label("更新", systemImage: "chevron.right")
                     }
@@ -116,10 +117,11 @@ struct LineView: View {
                 .position(x: width / 2, y: Layout.panelHeight - 34)
                 .zIndex(2)
 
-                if importer.message != "＋ 拖入图片" {
-                    Text(importer.message).font(.system(size: 11, weight: .medium)).foregroundStyle(.white).lineLimit(1)
+                if let message = importer.message {
+                    Text(message).font(.system(size: 12, weight: .medium)).foregroundStyle(.white).lineLimit(2)
                         .padding(.horizontal, 10).padding(.vertical, 3)
                         .background(Color(white: 0.18).opacity(0.98), in: Capsule())
+                        .frame(maxWidth: min(420, max(120, width - 40)))
                         .position(x: width / 2, y: Layout.panelHeight - 72)
                         .allowsHitTesting(false).zIndex(3)
                 }

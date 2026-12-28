@@ -136,6 +136,8 @@ struct CaptureSettingsView: View {
                         Text(r.name).lineLimit(1)
                         Text(r.state + (r.folderName.isEmpty ? "" : " · " + r.folderName))
                             .font(.caption).foregroundStyle(r.state == "已保存" ? .green : .secondary)
+                        Text(vault.syncState(for: r).label)
+                            .font(.caption).foregroundStyle(.secondary)
                     }.padding(.vertical, 4).tag(r.id)
                 }
             }.frame(minWidth: 250, maxWidth: 310)
@@ -146,6 +148,10 @@ struct CaptureSettingsView: View {
                     }
                     Text(r.state).font(.headline)
                     if let error = r.error { Text(error).foregroundStyle(.red).font(.caption) }
+                    Text(vault.syncState(for: r).label).font(.callout).foregroundStyle(.secondary)
+                    if vault.syncState(for: r) == .retry, let error = r.vaultError {
+                        Text(error).foregroundStyle(.red).font(.caption)
+                    }
                     TextField("标签，用逗号分隔", text: $tags)
                     TextEditor(text: $note).frame(minHeight: 70).border(.quaternary)
                     Text("备注和标签会作为同工作区内的 Markdown 附件保存。").font(.caption).foregroundStyle(.secondary)
@@ -172,30 +178,43 @@ struct CaptureSettingsView: View {
         }.frame(maxHeight: .infinity)
     }
     private var website: some View {
-        Form {
+        let groups = Dictionary(grouping: model.records) { vault.syncState(for: $0) }
+        let waiting = groups[.local, default: []]
+        let retrying = groups[.retry, default: []]
+        let queued = groups[.queued, default: []].count
+        let syncing = groups[.syncing, default: []].count
+        let synced = groups[.synced, default: []].count
+        let hasWork = !waiting.isEmpty || !retrying.isEmpty
+        return Form {
             Section("知行档案 · 爪爪收件箱") {
-                Label(vault.connected ? "设备已连接 · 原图保存到 COS" : "此电脑尚未连接", systemImage: vault.connected ? "checkmark.circle.fill" : "circle.dashed")
+                Label(vault.connected ? "同步已连接" : "尚未连接同步，请先登录", systemImage: vault.connected ? "checkmark.circle.fill" : "circle.dashed")
                 if !vault.connected {
-                    Text("网页登录与采集设备授权是两种连接。登录原有工作区不会自动启用 COS 同步；本地采集仍可正常使用。").font(.callout).foregroundStyle(.secondary)
+                    Text("登录网站后会验证同步权限，连接成功即可上传本地图片。").font(.callout).foregroundStyle(.secondary)
                 }
                 HStack {
-                    Button(vault.connected ? "导入其他连接…" : "连接此电脑…") { vault.importConnection() }
+                    Button("登录并连接同步") { CaptureSettings.shared.login() }
+                    Button("导入旧连接文件…") { vault.importConnection() }
                     if vault.connected {
                         Button("验证连接") { vault.checkConnection() }
-                        Button("导出连接文件…") { vault.exportConnection() }
+                        if vault.hasDeviceCredential { Button("导出连接文件…") { vault.exportConnection() } }
                     }
                     if vault.connecting { ProgressView().controlSize(.small) }
                 }.disabled(vault.connecting || vault.busy)
-                Text("新电脑：在已连接电脑导出连接文件，私密传输后在这里导入。当前服务使用共享同步凭据，网页登录不会自动授权设备。").font(.caption).foregroundStyle(.secondary)
+                Text("无需另一台电脑的连接文件。登录过期时重新登录即可；旧设备连接文件仍兼容。").font(.caption).foregroundStyle(.secondary)
                 if !vault.connectionMessage.isEmpty {
                     Text(vault.connectionMessage).font(.callout).textSelection(.enabled)
                 }
                 Toggle("自动同步新采集和后续整理到知行档案", isOn: $vault.automatic).disabled(!vault.connected)
                 HStack {
-                    Button("同步所有待同步图片") {
-                        vault.enqueue(model.records.filter { $0.vaultSyncedAt == nil || $0.vaultError != nil }.map(\.id), model: model)
-                    }.disabled(vault.busy || !vault.connected)
+                    Button(vault.busy ? "正在同步…" : "同步待处理图片") {
+                        vault.enqueue((waiting + retrying).map(\.id), model: model)
+                    }.disabled(vault.busy || !vault.connected || !hasWork)
                     Button("打开知行档案收件箱") { vault.openInbox() }
+                }
+                Text("待同步 \(waiting.count) 张 · 待重试 \(retrying.count) 张 · 已同步 \(synced) 张").font(.callout)
+                if vault.busy {
+                    Text("排队中 \(queued) 张 · 正在同步 \(syncing) 张")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
                 Text(vault.message).font(.caption).textSelection(.enabled)
                 Text("原图、OCR、备注、标签和采集时间一起同步；同一原图重复提交不会新增记录。网站需登录查看。").font(.caption).foregroundStyle(.secondary)
@@ -230,6 +249,8 @@ struct CaptureSettingsView: View {
     }
     private var shortcutSettings: some View {
         VStack(alignment: .leading, spacing: 18) {
+            HighlightSettings()
+            Divider()
             Text("全局快捷键").font(.headline)
             Text("爪爪运行时，在其他应用及全屏中也可使用。修改后立即生效。").foregroundStyle(.secondary)
             ForEach(CaptureAction.allCases) { action in
@@ -260,7 +281,7 @@ struct CaptureSettingsView: View {
             }
             Section("本地数据") {
                 Button("打开本地原件与笔记目录") { NSWorkspace.shared.open(WebsiteCapture.directory) }
-                Text("本地采集不依赖网站登录；换电脑后需单独配置连接。").font(.caption).foregroundStyle(.secondary)
+                Text("本地采集不依赖网站登录；换电脑后登录即可验证同步连接。").font(.caption).foregroundStyle(.secondary)
             }
             Section("体验改进") {
                 Toggle("发送匿名使用计数", isOn: $events.enabled)

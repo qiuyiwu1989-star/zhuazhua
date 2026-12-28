@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 import WebKit
 import CryptoKit
@@ -8,7 +9,7 @@ struct CaptureFolder: Codable, Identifiable {
     let name: String
     var depth: Int?
 }
-struct CaptureRecord: Codable, Identifiable {
+struct CaptureRecord: Codable, Identifiable, Equatable {
     var id: String
     var source: String
     var file: String
@@ -101,6 +102,7 @@ final class WebsiteCapture: ObservableObject {
         } catch { ledgerReadable = false; message = "读取本地采集记录失败：\(error.localizedDescription)" }
     }
     func startOCR() {
+        Task { await VaultSync.shared.connectWebsite() }
         ocrEnabled = true
         for record in records where record.ocrText == nil { recognize(record.id) }
         if VaultSync.shared.automatic {
@@ -136,11 +138,16 @@ final class WebsiteCapture: ObservableObject {
     }
     func persist() throws {
         guard ledgerReadable else { throw CaptureFailure(message: "本地记录无法读取，已停止写入以保护原记录") }
-        try JSONEncoder().encode(records).write(to: ledger, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: ledger.path)
+        let temporary = storage.appendingPathComponent(".captures-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        try JSONEncoder().encode(records).write(to: temporary, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
+        guard rename(temporary.path, ledger.path) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
     }
     @discardableResult
-    func stage(_ url: URL, allowAutomatic: Bool = true) -> String? {
+    func stage(_ url: URL, name: String? = nil, allowAutomatic: Bool = true) -> String? {
         do {
             guard ledgerReadable else { throw CaptureFailure(message: "本地记录无法读取，请先恢复记录文件") }
             let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
@@ -155,13 +162,16 @@ final class WebsiteCapture: ObservableObject {
             try bytes.write(to: local, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: local.path)
             records.insert(CaptureRecord(id: id, source: url.path, file: local.path,
-                                         name: url.lastPathComponent, created: Date()), at: 0)
-            try persist()
+                                         name: name ?? url.lastPathComponent, created: Date()), at: 0)
+            do { try persist() } catch {
+                records.removeAll { $0.id == id }
+                throw error
+            }
             if ocrEnabled { recognize(id) }
             else if allowAutomatic && VaultSync.shared.automatic { VaultSync.shared.enqueue([id], model: self) }
             if allowAutomatic && automatic && !selectedFolder.isEmpty { Task { await save(id) } }
             return id
-        } catch { message = "本地暂存失败：\(error.localizedDescription)"; return nil }
+        } catch { message = "本机保存失败，可重新导入 · \(error.localizedDescription)"; return nil }
     }
     @discardableResult
     func edit(_ id: String, note: String, tags: String) -> Bool {

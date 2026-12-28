@@ -243,12 +243,10 @@ final class Notes: ObservableObject {
                 guard let file else { throw CaptureFailure(message: "本地附件缺失，请重新插入图片") }
                 try await VaultSync.shared.syncAttachment(digest, file: file)
             }
-            let token = try String(contentsOf: credentialURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !token.isEmpty else { throw CaptureFailure(message: "尚未连接知行档案设备") }
             let f = ISO8601DateFormatter()
             let payload: [String: Any] = ["id":note.id,"title":note.title,"markdown":note.markdown,"tags":note.tags,"sourceURL":note.sourceURL,"collectedAt":f.string(from:note.collectedAt),"modifiedAt":f.string(from:note.modifiedAt),"attachments":note.attachments,"version":note.version]
-            var req = URLRequest(url: URL(string:"https://qiuyiwu.com/api/zhuazhua/notes")!); req.httpMethod = "POST"
-            req.setValue("Bearer " + token, forHTTPHeaderField:"Authorization"); req.setValue("application/json", forHTTPHeaderField:"Content-Type")
+            var req = try await CaptureAuthorization.request(URL(string:"https://qiuyiwu.com/api/zhuazhua/notes")!, credentialURL: credentialURL); req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField:"Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: payload)
             message = "正在同步笔记…"
             let (data, response) = try await session.data(for:req)

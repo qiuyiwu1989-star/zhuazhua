@@ -1,6 +1,9 @@
 <p align="center"><img src="assets/brand/app-icon.png" width="128" alt="爪爪图标"></p>
 <h1 align="center">爪爪 · ZhuaZhua</h1>
-<p align="center">把看到的资料抓住，把图片里的文字找回来。</p>
+
+**[下载 0.8.0 预览版](https://github.com/qiuyiwu1989-star/zhuazhua/releases/download/v0.8.0/ZhuaZhua-0.8.0-macOS.zip)** · [收藏和回看](docs/research-library.md) · [Codex 划线和授权](docs/codex-highlights.md)
+
+在 Codex 选中文字，右键复制，点「划线」或「批注」。点菜单栏爪印 →「我的划线」回看。需要整理时，点右上角「…」→「整理资料」。
 
 原生 macOS 截图收集与本地 OCR 检索工具。Swift、SwiftUI、AppKit 和 Apple Vision，无第三方 Swift 包依赖。
 
@@ -24,7 +27,9 @@ SIGN_IDENTITY=- scripts/build-app.sh debug
 open build/ZhuaZhua.app
 ```
 
-构建脚本产出 Apple silicon / Intel 通用应用。当前没有经 Developer ID 签名、公证的发行包；当前为 0.2.0 (7) 预览版；[下载](https://qiuyiwu.com/downloads/zhuazhua/) · [更新记录](CHANGELOG.md) · [版本发布规范](docs/RELEASING.md)。
+需要 macOS 14 或更新版本，支持 Apple 芯片与 Intel。解压后将 ZhuaZhua.app 拖入「应用程序」，再打开。预览版为临时签名，未获 Apple 公证。若系统拦截，请先核对来源及发布页 SHA-256。划线、批注、研究主题仅存本机。每台 Mac 需单独授权直接划线。
+
+[更新记录](CHANGELOG.md) · [版本发布规范](docs/RELEASING.md)
 
 ## 数据与联网
 

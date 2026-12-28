@@ -82,7 +82,14 @@ final class Line: ObservableObject {
         var item = Pegged(url: url, thumb: thumb)
         item.flying = flying
         items.append(item)
-        WebsiteCapture.shared.stage(url)
+        if !isRecording(url) {
+            let captures = WebsiteCapture.shared
+            let saved = captures.stage(url) != nil
+            if !quietly {
+                CaptureImport.shared.report(saved ? "已保存到本机" : "未收进图库 · 原文件仍在",
+                                            dismissAfter: saved ? 5 : 9)
+            }
+        }
         scroll = 0
         // A full line lets the oldest photo fall off the far end. Only one: a
         // line hung on a wider screen keeps its length here instead of losing

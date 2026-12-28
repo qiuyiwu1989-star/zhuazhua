@@ -8,6 +8,16 @@ final class AppUpdateTests: XCTestCase {
         XCTAssertFalse(AppRelease.newer("0.2.2", than: "0.2.3"))
         XCTAssertFalse(AppRelease.newer("invalid", than: "0.2.3"))
     }
+    func testLocalBuildCanUpgradeButNeverDowngrade() {
+        XCTAssertTrue(AppRelease.newer("0.6.0",than:"0.5.0-local"))
+        XCTAssertTrue(AppRelease.newer("0.10.0",than:"0.6.0-local"))
+        XCTAssertFalse(AppRelease.newer("0.2.4",than:"0.6.0-local"))
+        XCTAssertFalse(AppRelease.newer("0.6.0",than:"0.6.0-local"))
+        XCTAssertNil(AppRelease.installedComponents("0.6.0-local-local"))
+        XCTAssertNil(AppRelease.installedComponents("0.6.+2"))
+        XCTAssertNil(AppRelease.components("0.7.0-local"))
+        XCTAssertFalse(AppRelease.newer("0.7.0-local",than:"0.6.0-local"))
+    }
     func testDownloadMustMatchOfficialVersionAsset() {
         let name = "ZhuaZhua-0.2.3-macOS.zip"
         func release(_ url: String) -> AppRelease {

@@ -6,6 +6,7 @@ struct PeggedView: View {
     let item: Pegged
     @ObservedObject var line: Line
     @ObservedObject private var captures = WebsiteCapture.shared
+    @ObservedObject private var vault = VaultSync.shared
 
     @State private var swing: Double = 0
     @State private var arrived = false
@@ -14,6 +15,10 @@ struct PeggedView: View {
     private var copied: Bool { line.copiedID == item.id }
     private var dragging: Bool { line.draggingID == item.id }
     private var pressed: Bool { line.pressedID == item.id }
+    private var syncState: CaptureSyncState? {
+        captures.records.first { $0.source == item.url.path || $0.file == item.url.path }
+            .map { vault.syncState(for: $0) }
+    }
 
     var body: some View {
         VStack(spacing: -12) {
@@ -54,6 +59,21 @@ struct PeggedView: View {
 
     private var photoSize: CGSize { Self.photoSize(for: item.thumb.size) }
 
+    private func syncIcon(_ state: CaptureSyncState) -> some View {
+        let symbol: String
+        let color: Color
+        switch state {
+        case .local: (symbol, color) = ("circle", .secondary)
+        case .queued: (symbol, color) = ("clock", .secondary)
+        case .syncing: (symbol, color) = ("arrow.triangle.2.circlepath.circle.fill", .blue)
+        case .retry: (symbol, color) = ("exclamationmark.circle.fill", .orange)
+        case .synced: (symbol, color) = ("checkmark.circle.fill", .green)
+        }
+        return Image(systemName: symbol)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(color)
+    }
+
     private var card: some View {
         Image(nsImage: item.thumb)
             .resizable()
@@ -79,12 +99,10 @@ struct PeggedView: View {
                 }
             }
             .overlay(alignment: .bottomLeading) {
-                if let state = captures.status(item.url) {
-                    Image(systemName: state == "已入档" ? "checkmark.circle.fill" : state == "待同步" ? "exclamationmark.circle.fill" : state.contains("上传") ? "arrow.triangle.2.circlepath.circle.fill" : "circle")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(state == "已入档" ? Color.green : state == "待同步" ? Color.orange : state.contains("上传") ? Color.blue : Color.secondary)
+                if let state = syncState {
+                    syncIcon(state)
                         .padding(2).background(.regularMaterial, in: Circle())
-                        .padding(5).accessibilityLabel(state).allowsHitTesting(false)
+                        .padding(5).accessibilityLabel(state.label).allowsHitTesting(false)
                 }
             }
             .padding(Frame.inset)
@@ -118,7 +136,7 @@ struct PeggedView: View {
                     .opacity(hovering && !dragging ? 1 : 0)
                     .allowsHitTesting(false)
             }
-            .help((captures.status(item.url).map { $0 + " · " } ?? "") + "悬停放大 · 单击复制 · 双击快速预览")
+            .help((syncState.map { $0.label + " · " } ?? "") + "悬停放大 · 单击复制 · 双击快速预览")
             .overlay(GrabArea(item: item, line: line))
             .overlay(alignment: .bottom) {
                 if copied {

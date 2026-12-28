@@ -1,0 +1,315 @@
+import SwiftUI
+import AppKit
+
+extension Notification.Name {
+    static let simpleLibraryOpen = Notification.Name("ZhuaZhuaSimpleLibraryOpen")
+}
+
+// Apply the preview limit only after sorting and searching the entire library.
+struct SimplePage {
+    let rows: [LibraryItem]
+    let gallery: Bool
+    let hasMore: Bool
+    init(_ results: [LibraryItem], query: String, expanded: Bool) {
+        let browsing = query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+        hasMore = browsing && !expanded && results.count > 4
+        rows = hasMore ? Array(results.prefix(4)) : results
+        gallery = browsing && !rows.isEmpty && rows.allSatisfy { $0.contentKind == .images }
+    }
+
+    static func restored(_ saved: String, topics: [ResearchTopic]) -> String {
+        topics.contains { $0.id == saved } ? saved : "all"
+    }
+
+    static func annotation(_ item:LibraryItem,query:String) -> String? {
+        guard query.isEmpty, case .quote(let row) = item else { return nil }
+        let text = row.note.trimmingCharacters(in:.whitespacesAndNewlines)
+        return text.isEmpty ? nil : String(text.prefix(100))
+    }
+
+    static func preview(_ item: LibraryItem, query: String) -> String {
+        if !query.isEmpty {
+            let match = item.snippet(query)
+            if !match.isEmpty { return match }
+        }
+        switch item {
+        case .quote(let q): return String(q.text.prefix(180))
+        case .picture(let p): return p.note.isEmpty ? "图片" : p.note
+        case .note: return item.title
+        }
+    }
+}
+
+struct SimpleLibrary: View {
+    @ObservedObject private var pictures = WebsiteCapture.shared
+    @ObservedObject private var quotes = HighlightLibrary.shared
+    @ObservedObject private var notes = Notes.shared
+    @ObservedObject private var topics = ResearchTopics.shared
+    @State private var direct = QuoteSelection.trusted
+    @AppStorage(HighlightUI.bubbleKey) private var bubble = true
+    @State private var section = "all"
+    @State private var query = ""
+    @State private var expanded = false
+    @State private var opened: String?
+    @State private var picture: CaptureRecord?
+    @State private var packet: CitationDraft?
+    @State private var task: TopicTask?
+    @FocusState private var searching: Bool
+
+    private var title: String {
+        if section == "quotes" { return "我的划线" }
+        if section == "starred" { return "已星标" }
+        return topics.topics.first(where:{ $0.id == section })?.name ?? "最近收藏"
+    }
+    private var term: String { query.trimmingCharacters(in:.whitespacesAndNewlines) }
+    private func reset(_ target: String) {
+        section = target
+        opened = nil
+        expanded = false
+        searching = false
+        query = ""
+    }
+    private func restore() {
+        reset(SimplePage.restored(topics.lastScope,topics:topics.topics))
+    }
+    private func switchTo(_ target: String) {
+        reset(target)
+        if target != "quotes" && target != "starred" && topics.lastScope != target {
+            topics.remember(scope:target,selection:nil)
+        }
+    }
+    private func goBack() {
+        if let opened, section == "quotes", term.isEmpty,
+           !quotes.items.prefix(4).contains(where:{ LibraryItem.quote($0).id == opened }) {
+            expanded = true
+        }
+        opened = nil
+    }
+
+    private func read(_ item: LibraryItem) {
+        searching = false
+        opened = item.id
+    }
+
+    var body: some View {
+        let items = quotes.items.map(LibraryItem.quote) + pictures.records.map(LibraryItem.picture) + notes.records.map(LibraryItem.note)
+        let state = DeskResults(items:items,topics:topics.topics,membership:topics.memberships,
+                                favorites:topics.favorites,scope:section == "quotes" ? "all" : section,
+                                filter:section == "quotes" && term.isEmpty ? .highlights : .all,
+                                search:term,selection:nil,pickedIDs:[])
+        let item = opened.flatMap { key in state.catalog.first { $0.id == key } }
+        ZStack {
+            VStack(spacing:0) {
+                header(first:state.visible.first)
+                browse(SimplePage(state.visible,query:term,expanded:expanded))
+                    .id(section + "|" + term)
+                footer
+            }.opacity(item == nil ? 1 : 0).disabled(item != nil).allowsHitTesting(item == nil).accessibilityHidden(item != nil)
+            if let item {
+                reader(item,catalog:state.catalog).id(item.id)
+            }
+        }
+        .background(DeskStyle.paper)
+        .onAppear { restore() }
+        .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in
+            direct = QuoteSelection.trusted
+        }
+        .onReceive(NotificationCenter.default.publisher(for:.simpleLibraryOpen)) { event in
+            direct = QuoteSelection.trusted
+            if let id = event.userInfo?["quoteID"] as? String, !id.isEmpty {
+                reset("quotes")
+                if let row = quotes.record(id) { read(.quote(row)) }
+                else { HighlightUI.shared.notice("这条划线已不在收藏里") }
+            } else if event.userInfo?["highlights"] as? Bool == true { reset("quotes") }
+            else { restore() }
+        }
+        .onChange(of:state.catalog.map(\.id)) { _, ids in
+            if let opened, !ids.contains(opened) { self.opened = nil }
+        }
+        .onExitCommand {
+            if opened != nil { goBack() }
+            else if !query.isEmpty { query = "" }
+            else if expanded { expanded = false }
+            else { ResearchWindow.shared.hide() }
+        }
+        .sheet(item:$picture) { row in
+            CaptureDetail(recordID:row.id,ids:state.visible.compactMap {
+                if case .picture(let r) = $0 { return r.id }; return nil
+            }) { picture = nil }
+        }
+        .sheet(item:$packet) { draft in CitationSheet(draft:draft) }
+        .sheet(item:$task) { task in
+            TopicEditor(task:task,saved:switchTo,topics:topics,catalog:state.catalog)
+        }
+    }
+
+    private func header(first: LibraryItem?) -> some View {
+        HStack(spacing:14) {
+            Menu {
+                Button("最近收藏") { switchTo("all") }
+                Button("我的划线") { switchTo("quotes") }
+                Button("已星标") { switchTo("starred") }
+                if !topics.topics.isEmpty {
+                    Divider()
+                    ForEach(topics.topics) { topic in Button(topic.name) { switchTo(topic.id) } }
+                }
+            } label: {
+                HStack(spacing:7) {
+                    Text(term.isEmpty ? title : "搜索结果").font(.system(size:20,weight:.semibold)).lineLimit(1)
+                    Image(systemName:"chevron.down").font(.system(size:11,weight:.medium)).foregroundStyle(.secondary)
+                }.foregroundStyle(.primary)
+            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize(horizontal:false,vertical:true)
+                .accessibilityLabel(title)
+            Spacer(minLength:0)
+            HStack(spacing:7) {
+                Button { searching = true } label: { Image(systemName:"magnifyingglass") }
+                    .buttonStyle(.plain).keyboardShortcut("f").accessibilityLabel("搜索")
+                TextField("搜索全部收藏",text:$query).textFieldStyle(.plain).focused($searching)
+                    .onSubmit { if let first { read(first) } }
+                if !query.isEmpty {
+                    Button { query = "" } label: { Image(systemName:"xmark.circle.fill") }
+                        .buttonStyle(.plain).accessibilityLabel("清空搜索")
+                }
+            }.padding(.horizontal,10).frame(width:185,height:32)
+                .background(DeskStyle.muted,in:RoundedRectangle(cornerRadius:9))
+                .overlay(RoundedRectangle(cornerRadius:9).stroke(searching ? DeskStyle.ink : .clear))
+            Menu {
+                Button("整理资料…") { ResearchWindow.shared.organize() }
+                Button("新建主题…") { task = TopicTask() }
+                Button("图片墙…") { CaptureWaterfall.shared.show() }
+                Divider()
+                Button("划词设置…") { CaptureSettings.shared.show(); pictures.page = 3 }
+                Button("设置…") { CaptureSettings.shared.show() }
+            } label: {
+                Image(systemName:"ellipsis.circle").font(.system(size:18)).frame(width:26,height:30)
+            }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("更多")
+        }.padding(.horizontal,23).padding(.vertical,18)
+    }
+
+    private func browse(_ page: SimplePage) -> some View {
+        GeometryReader { geo in
+            let available = geo.size.height - (page.hasMore || expanded && term.isEmpty ? 43 : 0)
+            VStack(spacing:0) {
+                if page.rows.isEmpty {
+                    Text(!term.isEmpty ? "没有找到相关收藏" : section == "quotes" ? "还没有划线" : "这里还没有收藏")
+                        .foregroundStyle(.secondary).frame(maxWidth:.infinity,maxHeight:.infinity)
+                } else {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:12),count:page.gallery ? 2 : 1),
+                                      spacing:page.gallery ? 12 : 4) {
+                                ForEach(page.rows) { row in
+                                    Button { read(row) } label: {
+                                        SimpleRow(item:row,query:term,gallery:page.gallery,
+                                                  height:page.gallery ? max(90,min(240,(available-14)/2)) : max(53,min(88,(available-14)/4)))
+                                    }.buttonStyle(.plain)
+                                }
+                            }.padding(.horizontal,22)
+                        }
+                        .onChange(of:opened) { previous,current in
+                            guard current == nil, let previous, expanded || !term.isEmpty else { return }
+                            DispatchQueue.main.async { proxy.scrollTo(previous,anchor:.center) }
+                        }
+                    }
+                    if term.isEmpty && (page.hasMore || expanded) {
+                        Button(expanded ? "收起" : "查看全部") { expanded.toggle() }
+                            .buttonStyle(.plain).foregroundStyle(DeskStyle.ink).frame(height:43)
+                    }
+                }
+            }.frame(width:geo.size.width,height:geo.size.height)
+        }
+    }
+
+    private var footer: some View {
+        VStack(spacing:0) {
+            Divider()
+            HStack {
+                if !direct || !bubble {
+                    Button("开启直接划线…") {
+                        bubble = true
+                        QuoteSelection.shared.configureBubble(true)
+                        direct = QuoteSelection.trusted
+                        if !direct { QuoteSelection.shared.requestPermission() }
+                    }.buttonStyle(.plain).foregroundStyle(DeskStyle.ink)
+                        .help("在系统设置的辅助功能里允许爪爪读取选中文字")
+                } else {
+                    Button(section == "quotes" ? "最近收藏" : "我的划线") {
+                        switchTo(section == "quotes" ? "all" : "quotes")
+                    }.buttonStyle(.plain).foregroundStyle(DeskStyle.ink)
+                }
+                Spacer()
+                if !direct || !bubble {
+                    Button(section == "quotes" ? "最近收藏" : "我的划线") {
+                        switchTo(section == "quotes" ? "all" : "quotes")
+                    }.buttonStyle(DeskButton())
+                }
+                Button("收藏复制的文字") {
+                    let before = quotes.items.first?.id
+                    QuoteSelection.shared.captureClipboard(annotate:false)
+                    if quotes.items.first?.id != before { reset("all") }
+                }.buttonStyle(DeskButton(prominent:true))
+
+            }.padding(.horizontal,23).padding(.vertical,15)
+        }
+    }
+
+    private func reader(_ row: LibraryItem,catalog: [LibraryItem]) -> some View {
+        DeskReader(item:row,topics:topics,quotes:quotes,openImage:{ picture = $0 },openNote:{ id in
+            notes.search = ""; notes.showingTrash = false; notes.show()
+            DispatchQueue.main.async { notes.selected = id }
+        },openTopic:switchTo,cite:{ packet = CitationDraft(items:[row]) },catalog:catalog,
+                   createTopic:{ task = TopicTask(keys:[row.id]) },back:goBack) {
+            ForEach(topics.topics) { topic in
+                let included = topics.memberships[row.id]?.contains(topic.id) == true
+                Button(included ? "移出「\(topic.name)」" : "加入「\(topic.name)」") {
+                    if !topics.set([row.id],in:topic.id,included:!included) { HighlightUI.shared.notice("未能更新主题") }
+                }
+            }
+            Button("新建主题…") { task = TopicTask(keys:[row.id]) }
+        }
+    }
+}
+
+private struct SimpleRow: View {
+    let item: LibraryItem
+    let query: String
+    let gallery: Bool
+    let height: CGFloat
+    @State private var hovered = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius:10,style:.continuous)
+        let date = item.date.formatted(date:.abbreviated,time:.shortened)
+        Group {
+            if gallery, case .picture(let photo) = item {
+                DeskImage(path:photo.file,pixels:640)
+                    .frame(maxWidth:.infinity).frame(height:height)
+                    .background(DeskStyle.muted).clipShape(shape)
+                    .overlay(shape.strokeBorder(hovered ? DeskStyle.ink : Color.primary.opacity(0.07)))
+                    .help(date).accessibilityLabel("图片，" + date)
+            } else {
+                HStack(spacing:15) {
+                    if case .picture(let photo) = item {
+                        DeskImage(path:photo.file,pixels:132).frame(width:44,height:44)
+                            .background(DeskStyle.muted).clipShape(RoundedRectangle(cornerRadius:6))
+                    } else {
+                        Image(systemName:item.symbol).font(.system(size:17)).foregroundStyle(item.tint)
+                            .frame(width:44,height:44).background(item.tint.opacity(0.08),in:RoundedRectangle(cornerRadius:9))
+                    }
+                    VStack(alignment:.leading,spacing:4) {
+                        let note = SimplePage.annotation(item,query:query)
+                        Text(SimplePage.preview(item,query:query)).lineLimit(note == nil ? 2 : 1).lineSpacing(3)
+                            .font(.system(size:15)).multilineTextAlignment(.leading)
+                        if let note {
+                            Label(note,systemImage:"pencil").font(.system(size:12)).lineLimit(1).foregroundStyle(.secondary)
+                        }
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                    Text(Calendar.current.isDateInToday(item.date) ? item.date.formatted(date:.omitted,time:.shortened)
+                         : item.date.formatted(.dateTime.month(.defaultDigits).day()))
+                        .font(.system(size:12)).foregroundStyle(.secondary).fixedSize()
+                }.padding(.horizontal,9).frame(height:height)
+                    .background(hovered ? DeskStyle.muted : .clear,in:shape)
+            }
+        }.contentShape(Rectangle()).onHover { hovered = $0 }
+    }
+}

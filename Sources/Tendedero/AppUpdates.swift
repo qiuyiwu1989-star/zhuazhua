@@ -13,11 +13,17 @@ struct AppRelease: Decodable {
     static func components(_ value: String) -> [Int]? {
         let parts = value.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 3 else { return nil }
+        guard parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } }) else { return nil }
         let numbers = parts.compactMap { Int($0) }
         return numbers.count == 3 && numbers.allSatisfy { $0 >= 0 } ? numbers : nil
     }
+    // Local builds compare by their base version. Downloadable releases
+    // still require an exact three-component tag and official asset name.
+    static func installedComponents(_ value: String) -> [Int]? {
+        components(value.hasSuffix("-local") ? String(value.dropLast(6)) : value)
+    }
     static func newer(_ lhs: String, than rhs: String) -> Bool {
-        guard let a = components(lhs), let b = components(rhs) else { return false }
+        guard let a = components(lhs), let b = installedComponents(rhs) else { return false }
         return b.lexicographicallyPrecedes(a)
     }
     var downloadURL: URL? {
@@ -54,7 +60,12 @@ final class AppUpdates: ObservableObject {
     func check() async {
         guard !checking else { return }
         checking = true
+        available = nil
         defer { checking = false }
+        guard AppRelease.installedComponents(currentVersion) != nil else {
+            message = "无法识别本机版本 \(currentVersion)，请手动核对版本号"
+            return
+        }
         message = "正在检查更新…"
         do {
             var request = URLRequest(url: URL(string: "https://api.github.com/repos/qiuyiwu1989-star/zhuazhua/releases?per_page=30")!, timeoutInterval: 15)
@@ -67,7 +78,13 @@ final class AppUpdates: ObservableObject {
                 .sorted { AppRelease.newer($0.version, than: $1.version) }
             guard let latest = releases.first else { throw CaptureFailure(message: "暂未找到可下载的版本") }
             available = AppRelease.newer(latest.version, than: currentVersion) ? latest : nil
-            message = available == nil ? "当前已是最新版本 \(currentVersion)" : "发现 \(latest.version)\(latest.prerelease ? " 预览版" : "")"
+            if available != nil {
+                message = "发现 \(latest.version)\(latest.prerelease ? " 预览版" : "")"
+            } else if currentVersion.hasSuffix("-local") {
+                message = "本机 \(currentVersion) · 发布版 \(latest.version)，无需更新"
+            } else {
+                message = "当前已是最新版本 \(currentVersion)"
+            }
         } catch { message = "检查未完成：" + error.localizedDescription }
     }
 }

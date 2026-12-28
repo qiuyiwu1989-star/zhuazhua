@@ -1,18 +1,82 @@
 import AppKit
 import CryptoKit
 import SwiftUI
+import WebKit
+
+enum CaptureSyncState: Hashable {
+    case local, queued, syncing, retry, synced
+
+    var label: String {
+        switch self {
+        case .local: "待同步"
+        case .queued: "排队中"
+        case .syncing: "正在同步"
+        case .retry: "同步待重试"
+        case .synced: "已同步到知行档案"
+        }
+    }
+}
 
 /// Device credential is local-only; cloud credentials never enter the app.
 @MainActor
 final class VaultSync: ObservableObject {
     static let shared = VaultSync()
     static let tokenURL = WebsiteCapture.directory.appendingPathComponent(".vault-device-token")
+    // The screenshot listing is public. This endpoint requires the same authorization as capture uploads.
+    private static let connectionCheckURL = URL(string: "https://qiuyiwu.com/api/zhuazhua/metrics?days=7")!
     @Published var message = "原图保留在本地，同步后可在知行档案查看"
-    @Published var busy = false
+    @Published private(set) var busy = false
     @Published var automatic = UserDefaults.standard.bool(forKey: "vaultAutomatic") {
         didSet { UserDefaults.standard.set(automatic, forKey: "vaultAutomatic") }
     }
-    var connected: Bool { FileManager.default.fileExists(atPath: Self.tokenURL.path) }
+    @Published var sessionConnected = false
+    var hasDeviceCredential: Bool { FileManager.default.fileExists(atPath: Self.tokenURL.path) }
+    var connected: Bool { sessionConnected || hasDeviceCredential }
+
+    @discardableResult func connectWebsite() async -> Bool {
+        guard !connecting else { return sessionConnected }
+        connecting = true
+        defer { connecting = false }
+        do {
+            let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+            var request = try CaptureAuthorization.request(Self.connectionCheckURL, token: nil, cookies: cookies)
+            request.timeoutInterval = 15
+            let (data, response) = try await session.data(for: request)
+            try validateConnection(data, response)
+            sessionConnected = true
+            connectionMessage = "登录成功，同步连接已验证"
+            return true
+        } catch {
+            sessionConnected = false
+            connectionMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    private func validateConnection(_ data: Data, _ response: URLResponse) throws {
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if [301,302,303,307,308,401,403].contains(status) {
+            throw CaptureFailure(message: "登录已过期或无同步权限，请重新登录并连接同步")
+        }
+        guard status == 200, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              json["days"] as? Int == 7, json["items"] is [[String: Any]] else {
+            throw CaptureFailure(message: "同步服务暂不可用（HTTP \(status)），本地图片已保留")
+        }
+    }
+
+    func authorizedRequest(_ url: URL) async throws -> URLRequest {
+        if sessionConnected {
+            return try CaptureAuthorization.request(url, token: nil, cookies: await WKWebsiteDataStore.default().httpCookieStore.allCookies())
+        }
+        return try await CaptureAuthorization.request(url, credentialURL: Self.tokenURL)
+    }
+
+    private func checkAuthorization(_ response: URLResponse) throws {
+        if [301,302,303,307,308,401,403].contains((response as? HTTPURLResponse)?.statusCode ?? 0) {
+            sessionConnected = false
+            throw CaptureFailure(message: "登录已过期或连接无效，请登录并连接同步；原图已保留")
+        }
+    }
     @Published var connecting = false
     @Published var connectionMessage = ""
 
@@ -43,10 +107,22 @@ final class VaultSync: ObservableObject {
         Task {
             connecting = true
             defer { connecting = false }
+            let usesDeviceCredential = !sessionConnected && hasDeviceCredential
             do {
-                try await verify(String(contentsOf: Self.tokenURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines))
+                if usesDeviceCredential {
+                    try await verify(String(contentsOf: Self.tokenURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines))
+                } else {
+                    var request = try await authorizedRequest(Self.connectionCheckURL)
+                    request.timeoutInterval = 15
+                    let (data, response) = try await session.data(for: request)
+                    try validateConnection(data, response)
+                    sessionConnected = true
+                }
                 connectionMessage = "连接验证成功"
-            } catch { connectionMessage = "连接验证失败：" + error.localizedDescription }
+            } catch {
+                if !usesDeviceCredential { sessionConnected = false }
+                connectionMessage = "连接验证失败：" + error.localizedDescription
+            }
         }
     }
     private func verify(_ token: String) async throws {
@@ -54,16 +130,12 @@ final class VaultSync: ObservableObject {
               !token.contains(where: { $0.isWhitespace || $0.isNewline }) else {
             throw CaptureFailure(message: "连接文件为空或格式不正确")
         }
-        var request = URLRequest(url: URL(string: "https://qiuyiwu.com/api/zhuazhua/captures?limit=1")!, timeoutInterval: 15)
-        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        var request = try CaptureAuthorization.request(Self.connectionCheckURL, token: token, cookies: [])
+        request.timeoutInterval = 15
         let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if status == 401 || status == 403 { throw CaptureFailure(message: "连接凭据无效或已失效，请从已连接电脑重新导出") }
-        guard status == 200,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              json["items"] is [[String: Any]] else {
-            throw CaptureFailure(message: "同步服务暂不可用（HTTP \(status)），请稍后重试")
-        }
+        try validateConnection(data, response)
     }
     func exportConnection() {
         let panel = NSSavePanel()
@@ -78,8 +150,9 @@ final class VaultSync: ObservableObject {
             connectionMessage = "已导出连接文件。在另一台电脑的“同步与存储”中导入即可；两台电脑共用此凭据。"
         } catch { connectionMessage = "导出失败：" + error.localizedDescription }
     }
-    private var pending = Set<String>()
-    private var completions: [String: (Bool) -> Void] = [:]
+    @Published private var pending = Set<String>()
+    @Published private var uploading: CaptureRecord?
+    private var completions: [String: [(Bool) -> Void]] = [:]
     private let redirects = CaptureRedirects()
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -89,23 +162,70 @@ final class VaultSync: ObservableObject {
         return URLSession(configuration: config, delegate: redirects, delegateQueue: nil)
     }()
     func openInbox() { NSWorkspace.shared.open(URL(string: "https://qiuyiwu.com/vault/inbox/")!) }
+
+    func isSyncing(_ id: String) -> Bool {
+        uploading?.id == id || pending.contains(id)
+    }
+
+    func syncState(for record: CaptureRecord) -> CaptureSyncState {
+        if uploading?.id == record.id { return .syncing }
+        if pending.contains(record.id) { return .queued }
+        if record.vaultError != nil { return .retry }
+        return record.vaultSyncedAt == nil ? .local : .synced
+    }
+
     func enqueue(_ ids: [String], model: WebsiteCapture, completion: ((Bool) -> Void)? = nil) {
         guard !ids.isEmpty else { return }
-        if let completion { for id in ids { completions[id] = completion } }
-        pending.formUnion(ids)
+        for id in Set(ids) {
+            if let completion { completions[id, default: []].append(completion) }
+            if let uploading, uploading.id == id {
+                // Another caller can wait for this upload. Only changed metadata needs a second request.
+                if let latest = model.records.first(where: { $0.id == id }),
+                   !sameMetadata(latest, uploading) {
+                    pending.insert(id)
+                }
+            } else {
+                pending.insert(id)
+            }
+        }
         guard !busy else { return }
         busy = true
         Task {
-            var failures = 0; var successes = 0
+            var outcomes: [String: Bool] = [:]
             while let id = pending.first {
+                let record = model.records.first { $0.id == id }
+                uploading = record
                 pending.remove(id)
-                let success = await sync(id, model: model)
-                if success { successes += 1 } else { failures += 1 }
-                completions.removeValue(forKey: id)?(success)
+                var success = false
+                if let record {
+                    success = await sync(record, model: model)
+                    if let latest = model.records.first(where: { $0.id == id }) {
+                        if sameMetadata(latest, record) {
+                            // A user can undo an edit while the original upload is still in flight.
+                            pending.remove(id)
+                        } else if success && automatic {
+                            pending.insert(id)
+                        }
+                    }
+                }
+                uploading = nil
+                if !pending.contains(id) {
+                    outcomes[id] = success
+                    let callbacks = completions.removeValue(forKey: id) ?? []
+                    for callback in callbacks { callback(success) }
+                }
             }
             busy = false
+            let successes = outcomes.values.filter { $0 }.count
+            let failures = outcomes.count - successes
             message = failures == 0 ? "已同步 \(successes) 张到知行档案收件箱" : "已同步 \(successes) 张，\(failures) 张待重试；本地原图保留"
         }
+    }
+
+    private func sameMetadata(_ lhs: CaptureRecord, _ rhs: CaptureRecord) -> Bool {
+        lhs.name == rhs.name && lhs.created == rhs.created
+            && lhs.note == rhs.note && lhs.tags == rhs.tags
+            && (lhs.ocrText ?? "") == (rhs.ocrText ?? "")
     }
     /// Notes keep attachments outside the screenshot ledger until explicitly submitted.
     /// The server preserves any existing image metadata for this idempotent upload.
@@ -115,16 +235,15 @@ final class VaultSync: ObservableObject {
               SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == digest else {
             throw CaptureFailure(message: "附件校验失败或超过 64 MB，已停止上传")
         }
-        let token = try String(contentsOf: Self.tokenURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !token.isEmpty else { throw CaptureFailure(message: "尚未连接知行档案设备") }
         let now = ISO8601DateFormatter().string(from: Date())
         let payload: [String: Any] = ["digest": digest, "image": bytes.base64EncodedString(), "name": "图片附件.png",
             "note": "", "tags": "", "ocr": "", "collectedAt": now, "modifiedAt": now, "attachmentOnly": true]
-        var request = URLRequest(url: URL(string: "https://qiuyiwu.com/api/zhuazhua/captures")!)
-        request.httpMethod = "POST"; request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        var request = try await authorizedRequest(URL(string: "https://qiuyiwu.com/api/zhuazhua/captures")!)
+        request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
         let (data, response) = try await session.data(for: request)
+        try checkAuthorization(response)
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         guard (response as? HTTPURLResponse)?.statusCode == 200, json?["ok"] as? Bool == true,
               json?["digest"] as? String == digest, json?["storage"] as? String == "cos" else {
@@ -133,9 +252,12 @@ final class VaultSync: ObservableObject {
     }
     func sync(_ id: String, model: WebsiteCapture) async -> Bool {
         guard let record = model.records.first(where: { $0.id == id }) else { return false }
+        return await sync(record, model: model)
+    }
+
+    private func sync(_ record: CaptureRecord, model: WebsiteCapture) async -> Bool {
+        let id = record.id
         do {
-            let token = try String(contentsOf: Self.tokenURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !token.isEmpty else { throw CaptureFailure(message: "尚未连接知行档案设备") }
             let bytes = try Data(contentsOf: URL(fileURLWithPath: record.file))
             guard bytes.count <= 64 * 1024 * 1024 else { throw CaptureFailure(message: "图片超过 64 MB") }
             let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
@@ -144,13 +266,13 @@ final class VaultSync: ObservableObject {
             let payload: [String: Any] = ["digest": digest, "image": bytes.base64EncodedString(),
                 "name": record.name, "note": record.note, "tags": record.tags, "ocr": record.ocrText ?? "",
                 "collectedAt": formatter.string(from: record.created), "modifiedAt": formatter.string(from: Date())]
-            var request = URLRequest(url: URL(string: "https://qiuyiwu.com/api/zhuazhua/captures")!)
+            var request = try await authorizedRequest(URL(string: "https://qiuyiwu.com/api/zhuazhua/captures")!)
             request.httpMethod = "POST"
-            request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONSerialization.data(withJSONObject: payload)
             message = "正在同步：" + record.name
             let (data, response) = try await session.data(for: request)
+            try checkAuthorization(response)
             let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             guard let http = response as? HTTPURLResponse, http.statusCode == 200,
                   json?["ok"] as? Bool == true, json?["digest"] as? String == digest,
@@ -158,16 +280,15 @@ final class VaultSync: ObservableObject {
                 throw CaptureFailure(message: json?["error"] as? String ?? "同步未完成，请检查连接后重试")
             }
             if let i = model.records.firstIndex(where: { $0.id == id }) {
-                let unchanged = model.records[i].note == record.note && model.records[i].tags == record.tags && model.records[i].ocrText == record.ocrText
+                let unchanged = sameMetadata(model.records[i], record)
                 model.records[i].vaultSyncedAt = unchanged ? Date() : nil
                 model.records[i].vaultError = nil
                 try model.persist()
-                if !unchanged && automatic { pending.insert(id) }
             }
             return true
         } catch {
             if let i = model.records.firstIndex(where: { $0.id == id }) {
-                model.records[i].vaultError = error is CocoaError && !connected ? "尚未连接知行档案设备" : error.localizedDescription
+                model.records[i].vaultError = error.localizedDescription
                 try? model.persist()
             }
             return false

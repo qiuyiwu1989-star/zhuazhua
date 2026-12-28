@@ -16,7 +16,7 @@ final class CaptureWaterfall {
         guard let screen = LinePanel.screenUnderPointer() else { return }
         if panel == nil {
             let p = WaterfallPanel(contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: false)
-            p.title = "爪爪 · 全部采集"
+            p.title = "爪爪 · 图片墙"
             p.isReleasedWhenClosed = false
             p.level = .floating
             p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]

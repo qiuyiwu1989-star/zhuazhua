@@ -81,6 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if ClipboardWatcher.isEnabled { clipboardWatcher.start() }
 
         Notes.shared.retryPending()
+        HighlightUI.shared.start()
         CaptureImport.shared.onImported = { [weak self] url in self?.hangCapture(url) }
         registerShortcut()
 
@@ -160,28 +161,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
-        if !Inbox.wasOffered {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in self?.offerInbox() }
-        }
-
-        // Explicitly launching the app should give visible feedback every time.
-        showLineForOpen()
-        if !UserDefaults.standard.bool(forKey: "captureSetupShown") {
-            UserDefaults.standard.set(true, forKey: "captureSetupShown")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { CaptureSettings.shared.show() }
-        }
-        if !UserDefaults.standard.bool(forKey: "welcomed") {
-            UserDefaults.standard.set(true, forKey: "welcomed")
-            keepOpen = true
-            wanted = true
-            refresh()
-            reveal(pinned: true)
-        }
+        // Keep login launches quiet. Screenshot collection stays opt-in in Settings.
+        let launch = NSAppleEventManager.shared().currentAppleEvent
+        let login = launch?.paramDescriptor(forKeyword:AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
+        if !login { CaptureDrawer.shared.show() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        CaptureSettings.shared.show()
-        NSApp.activate(ignoringOtherApps: true)
+        CaptureDrawer.shared.show()
         return false
     }
 
@@ -272,19 +259,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Inbox.isEnabled = on
         if on { Inbox.apply() } else { Inbox.restore() }
         startWatcher()
-    }
-
-    /// Asked once. Changing system settings is the user's call, never ours.
-    private func offerInbox() {
-        Inbox.wasOffered = true
-        let alert = NSAlert()
-        alert.messageText = "让爪爪接管截图保存位置？"
-        alert.informativeText = "新截图会进入本地收纳目录，关闭系统截图浮动缩略图。图片另有本地副本；从收纳栏移除不会删除原件。退出时恢复系统截图设置。"
-        alert.addButton(withTitle: L("Turn on"))
-        alert.addButton(withTitle: L("Not now"))
-        if let icon = NSImage(named: "Tendedero") ?? NSApp.applicationIconImage { alert.icon = icon }
-        NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn { setInbox(true) }
     }
 
     /// Watching the clipboard is opt in, from the menu bar only.
@@ -679,7 +653,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         main.addItem(appItem)
         let application = NSMenu(title: "爪爪")
         application.addItem(ClosureMenuItem("设置…", key: ",") { CaptureSettings.shared.show() })
-        application.addItem(ClosureMenuItem("搜索与整理…") { CaptureDrawer.shared.show() })
+        application.addItem(ClosureMenuItem("打开收藏") { CaptureDrawer.shared.show() })
         application.addItem(.separator())
         application.addItem(NSMenuItem(title: "隐藏爪爪", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"))
         application.addItem(.separator())
@@ -701,10 +675,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
         let versionItem = NSMenuItem(title: "爪爪 \(version) (\(build))", action: nil, keyEquivalent: "")
         versionItem.isEnabled = false
-        menu.addItem(versionItem)
-        menu.addItem(ClosureMenuItem("版本与下载…") { NSWorkspace.shared.open(Self.updatesURL) })
+        let home = ClosureMenuItem("打开爪爪") { CaptureDrawer.shared.show() }
+        if let shortcut = CaptureAction.collection.shortcut(), shortcut.key.count == 1 {
+            home.keyEquivalent = shortcut.key
+            home.keyEquivalentModifierMask = shortcut.modifiers
+        }
+        menu.addItem(home)
+        menu.addItem(ClosureMenuItem("我的划线") { CaptureDrawer.shared.show(highlights:true) })
+        let clip = ClosureMenuItem("收藏复制的文字") { QuoteSelection.shared.captureClipboard(annotate:false) }
+        if let shortcut = CaptureAction.clipText.shortcut(), shortcut.key.count == 1 {
+            clip.keyEquivalent = shortcut.key
+            clip.keyEquivalentModifierMask = shortcut.modifiers
+        }
+        menu.addItem(clip)
+        menu.addItem(ClosureMenuItem("批注复制的文字") { QuoteSelection.shared.captureClipboard(annotate:true) })
         menu.addItem(.separator())
-
         let toggleItem = ClosureMenuItem(isRevealed ? L("Hide line") : L("Show line")) { [weak self] in
             self?.toggle()
         }
@@ -715,19 +700,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(toggleItem)
         menu.addItem(ClosureMenuItem("区域截图…") { CaptureShortcuts.shared.takeScreenshot() })
 
+        let more = NSMenu(title:"更多")
+        more.autoenablesItems = false
+        more.addItem(ClosureMenuItem("图片墙与批量整理…") { CaptureWaterfall.shared.show() })
+        more.addItem(ClosureMenuItem("采集记录…") { CaptureSettings.shared.show(collection:true) })
+        more.addItem(ClosureMenuItem("打开本地原件") { NSWorkspace.shared.open(WebsiteCapture.directory) })
+        more.addItem(.separator())
         let clearItem = ClosureMenuItem(L("Take everything down")) { [weak self] in
             self?.line.clear()
         }
         clearItem.isEnabled = line.liveCount > 0
-        menu.addItem(clearItem)
-
+        more.addItem(clearItem)
+        more.addItem(ClosureMenuItem("划线与快捷键…") {
+            CaptureSettings.shared.show()
+            WebsiteCapture.shared.page = 3
+        })
+        more.addItem(.separator())
+        more.addItem(versionItem)
+        more.addItem(ClosureMenuItem("版本与下载…") { NSWorkspace.shared.open(Self.updatesURL) })
+        let parent = NSMenuItem(title:"更多",action:nil,keyEquivalent:"")
+        parent.submenu = more
+        menu.addItem(parent)
         menu.addItem(.separator())
-        menu.addItem(ClosureMenuItem("搜索与整理…") { CaptureDrawer.shared.show() })
-        menu.addItem(ClosureMenuItem("采集记录…") { CaptureSettings.shared.show(collection: true) })
         menu.addItem(ClosureMenuItem("设置…", key: ",") { CaptureSettings.shared.show() })
-        menu.addItem(ClosureMenuItem("打开本地原件") { NSWorkspace.shared.open(WebsiteCapture.directory) })
-
-        menu.addItem(.separator())
         menu.addItem(ClosureMenuItem("退出爪爪", key: "q") {
             NSApp.terminate(nil)
         })

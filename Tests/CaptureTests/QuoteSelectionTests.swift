@@ -1,0 +1,171 @@
+import XCTest
+import AppKit
+@testable import Tendedero
+
+@MainActor
+final class QuoteSelectionTests: XCTestCase {
+    // No interaction with the user's clipboard, AX hierarchy or running apps.
+    private func write(_ text: String, to board: NSPasteboard,
+                       extra: [NSPasteboard.PasteboardType: String] = [:]) {
+        let item = NSPasteboardItem()
+        XCTAssertTrue(item.setString(text, forType: .string))
+        for (key, value) in extra { XCTAssertTrue(item.setString(value, forType: key)) }
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([item]))
+    }
+
+    func testExplicitClipboardAllowsExistingTextButCopyFallbackRejectsStaleText() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        write("旧内容", to: board)
+        let saved = try XCTUnwrap(QuotePasteboard(snapshot: board))
+        XCTAssertNil(QuotePasteboard.text(in: board, after: saved.generation))
+        XCTAssertEqual(QuotePasteboard.text(in: board), "旧内容")
+        write("新内容", to: board)
+        XCTAssertEqual(QuotePasteboard.text(in: board, after: saved.generation), "新内容")
+    }
+
+    func testDragAndDoubleClickButNotSingleClick() {
+        XCTAssertFalse(QuoteAccess.isSelectionGesture(from:.zero,to:NSPoint(x:2,y:2),clicks:1))
+        XCTAssertTrue(QuoteAccess.isSelectionGesture(from:.zero,to:NSPoint(x:-32,y:0),clicks:1))
+        XCTAssertTrue(QuoteAccess.isSelectionGesture(from:.zero,to:.zero,clicks:2))
+    }
+    func testManualSelectionNeedsFreshOrdinaryTextFromSameApp() {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let app = "com.openai.codex"
+        write("旧内容",to:board)
+        let previous = board.changeCount
+        XCTAssertNil(QuotePasteboard.freshCopy(in:board,after:previous,from:app))
+        write("其他应用",to:board,extra:[.init("org.nspasteboard.source"):"other"])
+        XCTAssertNil(QuotePasteboard.freshCopy(in:board,after:previous,from:app))
+        write("隐藏",to:board,extra:[.init("org.nspasteboard.ConcealedType"):"1"])
+        XCTAssertNil(QuotePasteboard.freshCopy(in:board,after:previous,from:app))
+        write("刚选中的句子",to:board)
+        XCTAssertEqual(QuotePasteboard.freshCopy(in:board,after:previous,from:app),"刚选中的句子")
+    }
+
+    func testFloatingActionsOnlyAcceptTheCopyThatOpenedThem() {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        write("过去的一句",to:board)
+        let start = board.changeCount
+        XCTAssertNil(CopyTicket(previous:start,current:start).read(board,from:"com.openai.codex"))
+        write("刚复制的一句",to:board)
+        let ticket = CopyTicket(previous:start,current:board.changeCount)
+        XCTAssertEqual(ticket.read(board,from:"com.openai.codex"),"刚复制的一句")
+        write("另一个复制操作",to:board)
+        XCTAssertNil(ticket.read(board,from:"com.openai.codex"))
+        write("其他来源",to:board,extra:[.init("org.nspasteboard.source"):"other"])
+        XCTAssertNil(CopyTicket(previous:start,current:board.changeCount).read(board,from:"com.openai.codex"))
+    }
+
+    func testRestoresOriginalFormatsAndPreservesWhitespace() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        write("原来", to: board, extra: [.html: "<b>原来</b>"])
+        let saved = try XCTUnwrap(QuotePasteboard(snapshot: board))
+        let text = "  一段文字\n  let x = true\n"
+        write(text, to: board)
+        XCTAssertEqual(QuotePasteboard.text(in: board, after: saved.generation), text)
+        saved.restore(in: board, replacing: board.changeCount)
+        XCTAssertEqual(board.string(forType: .string), "原来")
+        XCTAssertEqual(board.string(forType: .html), "<b>原来</b>")
+    }
+
+    func testRestoreNeverOverwritesANewerCopy() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        write("原文", to: board)
+        let saved = try XCTUnwrap(QuotePasteboard(snapshot: board))
+        write("选中文本", to: board)
+        let attempt = board.changeCount
+        write("用户之后复制的资料", to: board)
+        saved.restore(in: board, replacing: attempt)
+        XCTAssertEqual(board.string(forType: .string), "用户之后复制的资料")
+    }
+
+    func testEmptyPasteboardCanBeRestored() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        let saved = try XCTUnwrap(QuotePasteboard(snapshot: board))
+        write("文字", to: board)
+        saved.restore(in: board, replacing: board.changeCount)
+        XCTAssertNil(QuotePasteboard.text(in: board))
+    }
+
+    func testSkipsProtectedRichCopiesAndFiles() {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        for type in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType",
+                     "org.nspasteboard.AutoGeneratedType", "com.agilebits.onepassword"] {
+            write("不应取用", to: board, extra: [.init(type): "1"])
+            XCTAssertNil(QuotePasteboard(snapshot: board))
+            XCTAssertNil(QuotePasteboard.text(in: board))
+            XCTAssertFalse(QuotePasteboard.canReplaceCopy(in: board, from: "com.openai.codex"))
+        }
+        write("新文字", to: board, extra: [.init("org.nspasteboard.source"): "another.app"])
+        XCTAssertFalse(QuotePasteboard.canReplaceCopy(in: board, from: "com.openai.codex"))
+        XCTAssertTrue(QuotePasteboard.canReplaceCopy(in: board, from: "another.app"))
+        write("文件名", to: board, extra: [.fileURL: "file:///tmp/sample"])
+        XCTAssertNil(QuotePasteboard.text(in: board))
+    }
+
+    func testRejectsBlankOversizedAndMultiItemText() {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        write("  \n\t", to: board)
+        XCTAssertNil(QuotePasteboard.text(in: board))
+        let items = ["一", "二"].map { text in
+            let item = NSPasteboardItem()
+            item.setString(text, forType: .string)
+            return item
+        }
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects(items))
+        XCTAssertNil(QuotePasteboard.text(in: board))
+        XCTAssertFalse(QuoteAccess.isText(String(repeating: "文", count: 400_000)))
+    }
+
+    func testChatBubbleAndProtectedAppScopes() {
+        XCTAssertTrue(QuoteAccess.isChat("com.openai.codex"))
+        XCTAssertTrue(QuoteAccess.isChat("com.openai.chat"))
+        XCTAssertFalse(QuoteAccess.isChat("com.openai.chat.other"))
+        XCTAssertFalse(QuoteAccess.isChat(nil))
+        XCTAssertTrue(QuoteAccess.isProtectedApp("com.apple.Passwords"))
+        XCTAssertTrue(QuoteAccess.isProtectedApp("com.agilebits.onepassword7"))
+        XCTAssertTrue(QuoteAccess.isProtectedApp("com.apple.keychainaccess"))
+        XCTAssertFalse(QuoteAccess.isProtectedApp("com.openai.codex"))
+    }
+
+    func testOverlayFollowsDraggingDirectionAndAvoidsSelectedLines() {
+        let frame = NSRect(x: 0, y: 0, width: 1400, height: 900)
+        let size = NSSize(width: 224, height: 40)
+        let a = NSPoint(x: 420, y: 520), b = NSPoint(x: 610, y: 420)
+        let down = QuoteAnchor(start: a, end: b).origin(size: size, in: frame)
+        let up = QuoteAnchor(start: b, end: a).origin(size: size, in: frame)
+        XCTAssertTrue(down.y + size.height < b.y)
+        XCTAssertTrue(up.y > a.y)
+        let edge = QuoteAnchor(start: b, end: NSPoint(x: 700, y: 10)).origin(size: size, in: frame)
+        XCTAssertTrue(edge.y > b.y)
+    }
+
+    func testQuickNoteFitsSecondaryDisplayEvenWithTallSelection() {
+        let frame = NSRect(x: -1440, y: -300, width: 1440, height: 900)
+        let size = NSSize(width: 348, height: 154)
+        let anchor = QuoteAnchor(start: NSPoint(x: -1400, y: 585), end: NSPoint(x: -12, y: -285))
+        let position = anchor.origin(size: size, in: frame)
+        XCTAssertTrue(frame.contains(NSRect(origin: position, size: size)))
+    }
+
+    func testNoticeTruncatesOnGraphemeBoundariesAndSkipsSensitivePrefixes() {
+        XCTAssertEqual(QuotePreview.excerpt(" \n 先读\t 原文，再判断", limit: 5), "先读 原文…")
+        XCTAssertEqual(QuotePreview.excerpt("🙂👩🏻‍💻一段话", limit: 2), "🙂👩🏻‍💻…")
+        XCTAssertEqual(QuotePreview.excerpt("观点"), "观点")
+        for text in ["\t\n", "token = example", "验证码 123456", "密码 abc", "user@example.com",
+                     "https://example.test", "文字\u{202E}abc", "/Users/test/Documents", "abcdefgh1234567890123456"] {
+            XCTAssertNil(QuotePreview.excerpt(text))
+        }
+    }
+}

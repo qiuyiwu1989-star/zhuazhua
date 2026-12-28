@@ -38,6 +38,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Tendedero"
 
 cp LICENSE "$APP/Contents/Resources/LICENSE"
+cp scripts/zhuazhua_mcp.py "$APP/Contents/Resources/zhuazhua_mcp.py"
 
 # Icon
 WORK="$(mktemp -d)"
@@ -77,6 +78,18 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleLocalizations</key><array>${LANGUAGES}</array>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><false/>
+  <key>NSServices</key>
+  <array><dict>
+    <key>NSMenuItem</key><dict><key>default</key><string>划线到爪爪</string></dict>
+    <key>NSMessage</key><string>collectQuote</string>
+    <key>NSPortName</key><string>ZhuaZhua</string>
+    <key>NSSendTypes</key><array><string>public.utf8-plain-text</string><string>NSStringPboardType</string></array>
+  </dict><dict>
+    <key>NSMenuItem</key><dict><key>default</key><string>批注到爪爪</string></dict>
+    <key>NSMessage</key><string>annotateQuote</string>
+    <key>NSPortName</key><string>ZhuaZhua</string>
+    <key>NSSendTypes</key><array><string>public.utf8-plain-text</string><string>NSStringPboardType</string></array>
+  </dict></array>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSDesktopFolderUsageDescription</key>
   <string>ZhuaZhua watches the folder where macOS saves your screenshots so it can hang them on the line.</string>

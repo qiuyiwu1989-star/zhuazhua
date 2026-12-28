@@ -31,7 +31,6 @@ enum Inbox {
     private static let recordingTargetKey = "target-screenrecording" as CFString
 
     private static let enabledKey = "inboxEnabled"
-    private static let offeredKey = "inboxOffered"
     private static let savedKey = "inboxSavedSettings"
 
     static let folder: URL = {
@@ -43,12 +42,6 @@ enum Inbox {
     static var isEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: enabledKey) }
         set { UserDefaults.standard.set(newValue, forKey: enabledKey) }
-    }
-
-    /// Whether we already asked, so the offer appears only once.
-    static var wasOffered: Bool {
-        get { UserDefaults.standard.bool(forKey: offeredKey) }
-        set { UserDefaults.standard.set(newValue, forKey: offeredKey) }
     }
 
     /// Whether macOS is currently sending screenshots to our folder.

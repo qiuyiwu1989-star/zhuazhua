@@ -3,13 +3,17 @@ import Carbon
 import Combine
 
 enum CaptureAction: String, CaseIterable, Identifiable {
-    case region, line, collection, settings, note
+    case highlight, annotate, digest, clipText, collection, region, line, settings, note
     var id: String { rawValue }
     var title: String {
         switch self {
         case .region: return "区域截图"
         case .line: return "显示 / 隐藏收纳栏"
-        case .collection: return "打开爪爪搜索"
+        case .collection: return "搜索图片、划线与笔记"
+        case .highlight: return "划线收藏"
+        case .annotate: return "划线并批注"
+        case .digest: return "提炼选段"
+        case .clipText: return "收藏剪贴板文字"
         case .settings: return "打开设置"
         case .note: return "新建图文笔记"
         }
@@ -19,6 +23,10 @@ enum CaptureAction: String, CaseIterable, Identifiable {
         case .line: return .standard
         case .region: return Shortcut(keyCode: kVK_ANSI_S, modifiers: [.control, .option], key: "s")
         case .collection: return Shortcut(keyCode: kVK_ANSI_C, modifiers: [.control, .option], key: "c")
+        case .highlight: return Shortcut(keyCode: kVK_ANSI_H, modifiers: [.control, .option], key: "h")
+        case .annotate: return Shortcut(keyCode: kVK_ANSI_N, modifiers: [.control, .option], key: "n")
+        case .digest: return Shortcut(keyCode: kVK_ANSI_J, modifiers: [.control, .option], key: "j")
+        case .clipText: return Shortcut(keyCode: kVK_ANSI_V, modifiers: [.control, .option], key: "v")
         case .settings, .note: return nil
         }
     }
@@ -49,6 +57,10 @@ final class CaptureShortcuts: ObservableObject {
 
     func configure(line: @escaping () -> Void) {
         callbacks = [.line: line,
+                     .highlight: { QuoteSelection.shared.capture(annotate: false) },
+                     .annotate: { QuoteSelection.shared.capture(annotate: true) },
+                     .digest: { QuoteSelection.shared.captureDiscussion() },
+                     .clipText: { QuoteSelection.shared.captureClipboard(annotate: false) },
                      .region: { [weak self] in self?.takeScreenshot() },
                      .collection: { CaptureDrawer.shared.show() },
                      .settings: { CaptureSettings.shared.show() },
@@ -73,7 +85,10 @@ final class CaptureShortcuts: ObservableObject {
     }
     func register() {
         keys.removeAll(); failures.removeAll()
-        for action in CaptureAction.allCases {
+        // Honor any existing user binding before claiming the new defaults.
+        for action in CaptureAction.allCases.sorted(by: {
+            UserDefaults.standard.object(forKey: $0.storageKey) != nil && UserDefaults.standard.object(forKey: $1.storageKey) == nil
+        }) {
             guard let value = action.shortcut(), let callback = callbacks[action] else { continue }
             if let key = HotKey(value, action: callback) { keys[action] = key }
             else { failures.insert(action) }

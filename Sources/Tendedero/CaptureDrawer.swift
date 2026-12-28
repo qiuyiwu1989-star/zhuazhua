@@ -5,23 +5,20 @@ import SwiftUI
 final class CaptureDrawer {
     static let shared = CaptureDrawer()
     var onOpen: (() -> Void)?
-    private var window: NSPanel?
-    private var expanded = false
-    func show() {
+    func show(highlights: Bool = false, quoteID:String? = nil) {
         onOpen?()
-        CaptureWaterfall.shared.show()
+        CaptureWaterfall.shared.hide()
+        HighlightLibrary.shared.reload()
+        ResearchWindow.shared.show(highlights: highlights,quoteID:quoteID)
     }
 
-    func hide() { CaptureWaterfall.shared.hide() }
-    func toggleSize() { expanded.toggle(); place() }
-    private func place() {
-        guard let screen = window?.screen ?? LinePanel.screenUnderPointer() else { return }
-        let area = screen.visibleFrame
-        let height = expanded ? area.height : min(area.height, max(420, area.height * 0.58))
-        window?.setFrame(NSRect(x: area.minX + 12, y: area.maxY - height, width: area.width - 24, height: height), display: true, animate: true)
+    func hide() {
+        ResearchWindow.shared.hide()
+        CaptureWaterfall.shared.hide()
     }
 }
 
+// The existing gallery keeps batch tagging, date filters, OCR and sync.
 struct CaptureDrawerView: View {
     @ObservedObject private var model = WebsiteCapture.shared
     @FocusState private var searchFocused: Bool
@@ -49,10 +46,11 @@ struct CaptureDrawerView: View {
         VStack(spacing: 12) {
             HStack {
                 Image(systemName: "magnifyingglass")
-                TextField("搜索图片文字、文件名、备注、标签", text: $query).textFieldStyle(.roundedBorder).focused($searchFocused)
-                Text("\(matches.count) 张").foregroundStyle(.secondary)
-                Button(organizing ? "完成整理" : "选择与整理", systemImage: "checkmark.circle") { organizing.toggle() }
-                Button("收起", systemImage: "chevron.up") { CaptureDrawer.shared.hide() }.keyboardShortcut(.escape, modifiers: [])
+                TextField("搜索图片文字、文件名、备注或标签", text: $query).textFieldStyle(.roundedBorder).focused($searchFocused)
+                Text("共 \(matches.count) 张").foregroundStyle(.secondary)
+                Button(organizing ? "完成整理" : "整理图片", systemImage: "checkmark.circle") { organizing.toggle() }
+                Button("资料库", systemImage: "books.vertical") { CaptureDrawer.shared.show() }
+                Button("收起", systemImage: "chevron.up") { CaptureWaterfall.shared.hide() }.keyboardShortcut(.escape, modifiers: [])
             }
             if organizing {
             HStack {
@@ -108,7 +106,7 @@ struct CaptureDrawerView: View {
             }
             if matches.isEmpty {
                 Spacer()
-                Text(query.isEmpty ? "截图后，图片会自动收集到这里" : "没有匹配的图片，试试其他关键词").foregroundStyle(.secondary)
+                Text(query.isEmpty ? "截图后，图片会收集到这里" : "没有匹配的图片，试试其他关键词").foregroundStyle(.secondary)
                 Spacer()
             } else {
                 ScrollView {
@@ -168,11 +166,10 @@ struct CaptureDrawerView: View {
         }
         .padding(16).frame(minWidth: 640, minHeight: 320)
         .onKeyPress(.space) {
-            guard !searchFocused, !tagFocused, preview == nil, let first = matches.first(where: { selected.contains($0.id) }) else { return .ignored }
+            guard organizing, !searchFocused, !tagFocused, preview == nil, let first = matches.first(where: { selected.contains($0.id) }) else { return .ignored }
             preview = first; return .handled
         }
         .onAppear { searchFocused = true }
-        .onReceive(NotificationCenter.default.publisher(for: .captureSearchFocus)) { _ in searchFocused = true }
         .sheet(item: $preview) { record in
             CaptureDetail(recordID: record.id, ids: matches.map(\.id)) { preview = nil }
         }
@@ -180,7 +177,7 @@ struct CaptureDrawerView: View {
 }
 
 extension Notification.Name {
-    static let captureSearchFocus = Notification.Name("captureSearchFocus")
+    static let researchSearchFocus = Notification.Name("researchSearchFocus")
 }
 
 enum CaptureTags {
