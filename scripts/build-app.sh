@@ -101,6 +101,11 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+# Remove local build paths in the debug symbol map before signing releases.
+if [ "$CONFIG" = release ]; then
+  /usr/bin/strip -S "$APP/Contents/MacOS/Tendedero"
+fi
+
 # Sign with a Developer ID when one is in the keychain (or SIGN_IDENTITY is
 # set), with the hardened runtime and a secure timestamp that notarization
 # requires. Without one, sign ad hoc so the app still runs locally.
