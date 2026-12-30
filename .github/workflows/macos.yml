@@ -1,0 +1,21 @@
+name: macOS checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      ZHUA_LIVE_SYNC: "0"
+      SIGN_IDENTITY: "-"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: swift test --skip VaultLiveTests
+      - run: bash scripts/check-sync.sh
+      - run: swift scripts/check-strings.swift
+      - run: /usr/bin/python3 -I -B scripts/test_zhuazhua_mcp.py
+      - run: bash scripts/build-app.sh release
+      - run: codesign --verify --deep --strict build/ZhuaZhua.app

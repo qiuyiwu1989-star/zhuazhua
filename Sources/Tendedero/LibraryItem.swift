@@ -28,7 +28,7 @@ enum LibraryItem: Identifiable, Equatable {
     var sourceLabel: String {
         switch self {
         case .quote(let x): [x.source, x.byline].filter { !$0.isEmpty }.joined(separator: " · ")
-        case .picture(let x): (x.ocrText ?? "").isEmpty ? "本机图片" : "本机图片 · OCR"
+        case .picture(let x): (x.shotOrigin?.label ?? "本机图片") + ((x.ocrText ?? "").isEmpty ? "" : " · OCR")
         case .note: "图文笔记"
         }
     }
@@ -59,7 +59,7 @@ enum LibraryItem: Identifiable, Equatable {
     private var fields: [String] {
         switch self {
         case .quote(let x): [x.digest ?? "", x.text, x.note, x.context?.question ?? "", x.context?.title ?? ""]
-        case .picture(let x): [x.note, x.ocrText ?? "", x.tags]
+        case .picture(let x): [x.note, x.ocrText ?? "", x.tags, x.shotOrigin?.label ?? ""]
         case .note(let x): [x.markdown, x.tags]
         }
     }

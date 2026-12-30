@@ -4,10 +4,18 @@ import Combine
 
 enum CaptureAction: String, CaseIterable, Identifiable {
     case highlight, annotate, digest, clipText, collection, region, line, settings, note
+    case shotWindow, shotDisplay, shotEdit, shotTemp, shotPersonal, pinLast, pinToggle
     var id: String { rawValue }
     var title: String {
         switch self {
         case .region: return "区域截图"
+        case .shotWindow: return "窗口截图"
+        case .shotDisplay: return "截取当前屏幕"
+        case .shotEdit: return "截图并标注"
+        case .shotPersonal: return "私密截图"
+        case .shotTemp: return "临时截图"
+        case .pinLast: return "贴出最近的归档截图"
+        case .pinToggle: return "显示 / 隐藏贴图"
         case .line: return "显示 / 隐藏收纳栏"
         case .collection: return "搜索图片、划线与笔记"
         case .highlight: return "划线收藏"
@@ -27,7 +35,7 @@ enum CaptureAction: String, CaseIterable, Identifiable {
         case .annotate: return Shortcut(keyCode: kVK_ANSI_N, modifiers: [.control, .option], key: "n")
         case .digest: return Shortcut(keyCode: kVK_ANSI_J, modifiers: [.control, .option], key: "j")
         case .clipText: return Shortcut(keyCode: kVK_ANSI_V, modifiers: [.control, .option], key: "v")
-        case .settings, .note: return nil
+        case .settings, .note, .shotWindow, .shotDisplay, .shotEdit, .shotTemp, .shotPersonal, .pinLast, .pinToggle: return nil
         }
     }
     var storageKey: String { self == .line ? "shortcut" : "captureShortcut." + rawValue }
@@ -52,8 +60,7 @@ final class CaptureShortcuts: ObservableObject {
     private var callbacks: [CaptureAction: () -> Void] = [:]
     private var failures = Set<CaptureAction>()
     private var localMonitor: Any?
-    private var capture: Process?
-    var prepareCapture: (() -> Void)?
+    var onRegistered:(() -> Void)?
 
     func configure(line: @escaping () -> Void) {
         callbacks = [.line: line,
@@ -61,7 +68,14 @@ final class CaptureShortcuts: ObservableObject {
                      .annotate: { QuoteSelection.shared.capture(annotate: true) },
                      .digest: { QuoteSelection.shared.captureDiscussion() },
                      .clipText: { QuoteSelection.shared.captureClipboard(annotate: false) },
-                     .region: { [weak self] in self?.takeScreenshot() },
+                     .region: { ShotStudio.shared.start() },
+                     .shotWindow: { ShotStudio.shared.start(.window) },
+                     .shotDisplay: { ShotStudio.shared.start(.display) },
+                     .shotEdit: { ShotStudio.shared.start(review:true) },
+                     .shotTemp: { ShotStudio.shared.start(destination:.temporary) },
+                     .shotPersonal: { ShotStudio.shared.start(destination:.personal) },
+                     .pinLast: { ShotStudio.shared.pinLast() },
+                     .pinToggle: { ShotPins.shared.toggle() },
                      .collection: { CaptureDrawer.shared.show() },
                      .settings: { CaptureSettings.shared.show() },
                      .note: { Notes.shared.create() }]
@@ -95,6 +109,7 @@ final class CaptureShortcuts: ObservableObject {
         }
         if !failures.isEmpty { message = "快捷键被占用：" + failures.map(\.title).sorted().joined(separator: "、") + "。请修改组合键。" }
         revision += 1
+        onRegistered?()
     }
     func label(_ action: CaptureAction) -> String {
         _ = revision
@@ -120,7 +135,8 @@ final class CaptureShortcuts: ObservableObject {
         }
     }
     static func isSystemScreenshot(_ value: Shortcut) -> Bool {
-        value.modifiers == [.command, .shift] && [kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5].contains(value.keyCode)
+        (value.modifiers == [.command,.shift] || value.modifiers == [.control,.command,.shift]) &&
+        [kVK_ANSI_3,kVK_ANSI_4,kVK_ANSI_5,kVK_ANSI_6].contains(value.keyCode)
     }
     func apply(_ value: Shortcut?, to action: CaptureAction) {
         if let value, Self.isSystemScreenshot(value) {
@@ -145,37 +161,4 @@ final class CaptureShortcuts: ObservableObject {
         register()
     }
     func reset(_ action: CaptureAction) { apply(action.standard, to: action) }
-    func takeScreenshot() {
-        guard capture == nil else { message = "截图选区已打开，Escape 可取消"; return }
-        // Use the system's capture UI; don't change macOS's own shortcut settings.
-        let directory = Inbox.folder
-        do { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
-        catch { message = "无法创建截图目录：\(error.localizedDescription)"; return }
-        prepareCapture?()
-        let url = directory.appendingPathComponent("Capture-\(UUID().uuidString).png")
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        process.arguments = ["-i", "-x", url.path]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        process.terminationHandler = { [weak self] process in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.capture = nil
-                if FileManager.default.fileExists(atPath: url.path) {
-                    NotificationCenter.default.post(name: .captureShortcutCompleted, object: url)
-                    self.message = "截图已加入爪爪"
-                } else {
-                    self.message = process.terminationStatus == 0 ? "已取消截图" : "截图未完成；若系统提示屏幕录制权限，请在系统设置中允许爪爪后重试。"
-                }
-            }
-        }
-        do {
-            try process.run(); capture = process
-            message = "拖动选择截图区域，Escape 取消"
-        } catch { message = "无法启动截图：\(error.localizedDescription)" }
-    }
-}
-extension Notification.Name {
-    static let captureShortcutCompleted = Notification.Name("QiuyiwuCapture.shortcutCompleted")
 }

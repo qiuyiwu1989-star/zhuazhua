@@ -4,7 +4,7 @@ import SwiftUI
 import WebKit
 
 enum CaptureSyncState: Hashable {
-    case local, queued, syncing, retry, synced
+    case local, queued, syncing, retry, synced, missing
 
     var label: String {
         switch self {
@@ -13,8 +13,35 @@ enum CaptureSyncState: Hashable {
         case .syncing: "正在同步"
         case .retry: "同步待重试"
         case .synced: "已同步到知行档案"
+        case .missing: "原图缺失"
         }
     }
+}
+
+extension CaptureRecord {
+    var originalAvailable:Bool {
+        FileManager.default.fileExists(atPath:file) && !ShotStorage.standard.owns(URL(fileURLWithPath:file))
+    }
+    func verifiedImage() throws -> Data {
+        guard originalAvailable else { throw CaptureFailure(message:"原图缺失，请在采集记录里找回文件") }
+        let bytes = try ShotRaster.load(URL(fileURLWithPath:file))
+        guard ShotRaster.digest(bytes) == id else { throw CaptureFailure(message:"原图已被改动，已停止上传") }
+        return bytes
+    }
+    var requiresSync:Bool { vaultSyncedAt == nil || vaultError != nil }
+    var readyForSync:Bool { requiresSync && originalAvailable }
+}
+
+/// In-memory delay for automatic retries. Manual retry remains immediate.
+struct ImageRetrySchedule {
+    struct Attempt { let count:Int; let date:Date }
+    private var entries:[String:Attempt] = [:]
+    mutating func failed(_ id:String,now:Date = Date()) {
+        let n = min((entries[id]?.count ?? 0)+1,6)
+        entries[id] = Attempt(count:n,date:now.addingTimeInterval(min(300,12*pow(2.0,Double(n-1)))))
+    }
+    mutating func clear(_ id:String) { entries[id] = nil }
+    func ready(_ id:String,now:Date = Date()) -> Bool { (entries[id]?.date ?? .distantPast) <= now }
 }
 
 /// Device credential is local-only; cloud credentials never enter the app.
@@ -24,21 +51,45 @@ final class VaultSync: ObservableObject {
     static let tokenURL = WebsiteCapture.directory.appendingPathComponent(".vault-device-token")
     // The screenshot listing is public. This endpoint requires the same authorization as capture uploads.
     private static let connectionCheckURL = URL(string: "https://qiuyiwu.com/api/zhuazhua/metrics?days=7")!
+    @Published var libraryStatus = "等待资料库同步"
     @Published var message = "原图保留在本地，同步后可在知行档案查看"
     @Published private(set) var busy = false
-    @Published var automatic = UserDefaults.standard.bool(forKey: "vaultAutomatic") {
-        didSet { UserDefaults.standard.set(automatic, forKey: "vaultAutomatic") }
+    private let preferences:UserDefaults
+    private let sessionOverride:URLSession?
+    private let cookieSource:() async -> [HTTPCookie]
+    private let deviceURL:URL
+    init(preferences:UserDefaults = .standard, session:URLSession? = nil,
+         deviceURL:URL? = nil,
+         cookies:@escaping () async -> [HTTPCookie] = { await WKWebsiteDataStore.default().httpCookieStore.allCookies() }) {
+        self.preferences = preferences
+        self.automatic = preferences.bool(forKey:"vaultAutomatic")
+        self.sessionOverride = session
+        self.cookieSource = cookies
+        self.deviceURL = deviceURL ?? Self.tokenURL
+    }
+    @Published var automatic:Bool {
+        didSet {
+            preferences.set(automatic, forKey:"vaultAutomatic")
+            if automatic && self === Self.shared { Task { await LibrarySync.shared.run() } }
+        }
     }
     @Published var sessionConnected = false
-    var hasDeviceCredential: Bool { FileManager.default.fileExists(atPath: Self.tokenURL.path) }
+    var hasDeviceCredential: Bool { FileManager.default.fileExists(atPath:deviceURL.path) }
     var connected: Bool { sessionConnected || hasDeviceCredential }
 
+    private var validation:Task<Bool,Never>?
     @discardableResult func connectWebsite() async -> Bool {
+        if let validation { return await validation.value }
         guard !connecting else { return sessionConnected }
         connecting = true
-        defer { connecting = false }
+        let task = Task { @MainActor in await self.validateWebsite() }
+        validation = task
+        defer { validation = nil; connecting = false }
+        return await task.value
+    }
+    private func validateWebsite() async -> Bool {
         do {
-            let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+            let cookies = await cookieSource()
             var request = try CaptureAuthorization.request(Self.connectionCheckURL, token: nil, cookies: cookies)
             request.timeoutInterval = 15
             let (data, response) = try await session.data(for: request)
@@ -66,9 +117,11 @@ final class VaultSync: ObservableObject {
 
     func authorizedRequest(_ url: URL) async throws -> URLRequest {
         if sessionConnected {
-            return try CaptureAuthorization.request(url, token: nil, cookies: await WKWebsiteDataStore.default().httpCookieStore.allCookies())
+            do { return try CaptureAuthorization.request(url, token:nil, cookies:await cookieSource()) }
+            catch { sessionConnected = false; connectionMessage = error.localizedDescription; throw error }
         }
-        return try await CaptureAuthorization.request(url, credentialURL: Self.tokenURL)
+        let token = (try? String(contentsOf:deviceURL,encoding:.utf8))?.trimmingCharacters(in:.whitespacesAndNewlines)
+        return try CaptureAuthorization.request(url,token:token,cookies:await cookieSource())
     }
 
     private func checkAuthorization(_ response: URLResponse) throws {
@@ -152,9 +205,12 @@ final class VaultSync: ObservableObject {
     }
     @Published private var pending = Set<String>()
     @Published private var uploading: CaptureRecord?
+    private var manual = Set<String>()
+    private var retrySchedule = ImageRetrySchedule()
     private var completions: [String: [(Bool) -> Void]] = [:]
     private let redirects = CaptureRedirects()
     private lazy var session: URLSession = {
+        if let sessionOverride { return sessionOverride }
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.timeoutIntervalForRequest = 90
@@ -168,15 +224,28 @@ final class VaultSync: ObservableObject {
     }
 
     func syncState(for record: CaptureRecord) -> CaptureSyncState {
+        guard record.originalAvailable else { return .missing }
         if uploading?.id == record.id { return .syncing }
         if pending.contains(record.id) { return .queued }
         if record.vaultError != nil { return .retry }
         return record.vaultSyncedAt == nil ? .local : .synced
     }
 
-    func enqueue(_ ids: [String], model: WebsiteCapture, completion: ((Bool) -> Void)? = nil) {
-        guard !ids.isEmpty else { return }
-        for id in Set(ids) {
+    func enqueue(_ ids:[String], model:WebsiteCapture, automaticRequest:Bool = false, completion:((Bool) -> Void)? = nil) {
+        guard !ids.isEmpty, !automaticRequest || automatic else { return }
+        let requested = Set(ids)
+        let eligible = Set(model.records.compactMap { record -> String? in
+            guard requested.contains(record.id), record.originalAvailable else { return nil }
+            if automaticRequest && (!record.requiresSync || !retrySchedule.ready(record.id)) { return nil }
+            return record.id
+        })
+        if !automaticRequest && eligible.count != requested.count {
+            message = "部分原图缺失，请在采集记录中找回"
+            for _ in requested.subtracting(eligible) { completion?(false) }
+        }
+        guard !eligible.isEmpty else { return }
+        if !automaticRequest { manual.formUnion(eligible) }
+        for id in eligible {
             if let completion { completions[id, default: []].append(completion) }
             if let uploading, uploading.id == id {
                 // Another caller can wait for this upload. Only changed metadata needs a second request.
@@ -193,12 +262,15 @@ final class VaultSync: ObservableObject {
         Task {
             var outcomes: [String: Bool] = [:]
             while let id = pending.first {
+                let requestedManually = manual.remove(id) != nil
+                pending.remove(id)
+                guard requestedManually || automatic else { continue }
                 let record = model.records.first { $0.id == id }
                 uploading = record
-                pending.remove(id)
                 var success = false
                 if let record {
                     success = await sync(record, model: model)
+                    if success { retrySchedule.clear(id) } else { retrySchedule.failed(id) }
                     if let latest = model.records.first(where: { $0.id == id }) {
                         if sameMetadata(latest, record) {
                             // A user can undo an edit while the original upload is still in flight.
@@ -210,12 +282,14 @@ final class VaultSync: ObservableObject {
                 }
                 uploading = nil
                 if !pending.contains(id) {
+                    manual.remove(id)
                     outcomes[id] = success
                     let callbacks = completions.removeValue(forKey: id) ?? []
                     for callback in callbacks { callback(success) }
                 }
             }
             busy = false
+            guard !outcomes.isEmpty else { return }
             let successes = outcomes.values.filter { $0 }.count
             let failures = outcomes.count - successes
             message = failures == 0 ? "已同步 \(successes) 张到知行档案收件箱" : "已同步 \(successes) 张，\(failures) 张待重试；本地原图保留"
@@ -255,21 +329,28 @@ final class VaultSync: ObservableObject {
         return await sync(record, model: model)
     }
 
+    /// Explicit allowlist. Local file paths, source application and editing data
+    /// have no representation in the 0.9 server contract.
+    nonisolated static func payload(_ record:CaptureRecord,image:Data) throws -> Data {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions.insert(.withFractionalSeconds)
+        let payload:[String:Any] = ["digest":record.id,"image":image.base64EncodedString(),
+            "baseModified":record.remoteStamp ?? "", "name":record.name,"note":record.note,
+            "tags":record.tags,"ocr":record.ocrText ?? "",
+            "collectedAt":formatter.string(from:record.created),"modifiedAt":formatter.string(from:Date())]
+        return try JSONSerialization.data(withJSONObject:payload)
+    }
+
     private func sync(_ record: CaptureRecord, model: WebsiteCapture) async -> Bool {
         let id = record.id
         do {
-            let bytes = try Data(contentsOf: URL(fileURLWithPath: record.file))
-            guard bytes.count <= 64 * 1024 * 1024 else { throw CaptureFailure(message: "图片超过 64 MB") }
-            let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-            guard digest == record.id else { throw CaptureFailure(message: "本地原图校验失败，已停止上传") }
-            let formatter = ISO8601DateFormatter()
-            let payload: [String: Any] = ["digest": digest, "image": bytes.base64EncodedString(),
-                "name": record.name, "note": record.note, "tags": record.tags, "ocr": record.ocrText ?? "",
-                "collectedAt": formatter.string(from: record.created), "modifiedAt": formatter.string(from: Date())]
+            let bytes = try await Task.detached { try record.verifiedImage() }.value
+            let digest = record.id
+            let body = try await Task.detached { try Self.payload(record,image:bytes) }.value
             var request = try await authorizedRequest(URL(string: "https://qiuyiwu.com/api/zhuazhua/captures")!)
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+            request.httpBody = body
             message = "正在同步：" + record.name
             let (data, response) = try await session.data(for: request)
             try checkAuthorization(response)
@@ -280,10 +361,12 @@ final class VaultSync: ObservableObject {
                 throw CaptureFailure(message: json?["error"] as? String ?? "同步未完成，请检查连接后重试")
             }
             if let i = model.records.firstIndex(where: { $0.id == id }) {
-                let unchanged = sameMetadata(model.records[i], record)
+                let previous = model.records[i]
+                let unchanged = sameMetadata(previous, record)
+                model.records[i].remoteStamp = json?["modifiedAt"] as? String
                 model.records[i].vaultSyncedAt = unchanged ? Date() : nil
                 model.records[i].vaultError = nil
-                try model.persist()
+                do { try model.persist() } catch { model.records[i] = previous; throw error }
             }
             return true
         } catch {

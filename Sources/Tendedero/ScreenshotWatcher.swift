@@ -1,8 +1,8 @@
 import Foundation
+import ImageIO
 
 /// Watches the folder macOS saves screenshots to and reports new ones.
-/// Tendedero never takes screenshots itself: you keep your usual shortcut
-/// (or CleanShot, or anything else) and the line just picks them up.
+/// Screenshots from the built-in camera bypass this path completely.
 final class ScreenshotWatcher {
     let folder: URL
     /// On the Desktop we only accept real screenshots, tagged by macOS with an
@@ -12,6 +12,7 @@ final class ScreenshotWatcher {
     /// Tendedero's own folder, where nothing else is saved.
     private let acceptsRecordings: Bool
     private var known: Set<String>?
+    private var attempts = [String:Int]()
     private var source: DispatchSourceFileSystemObject?
     private var pending: DispatchWorkItem?
     /// A `start()` that is still waiting on the folder, off the main thread.
@@ -128,39 +129,69 @@ final class ScreenshotWatcher {
             missed = true
             return
         }
+        guard !stopped else { return }
         listing = true
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let prior = known
+        DispatchQueue.global(qos:.userInitiated).async { [weak self] in
             guard let self else { return }
-            let files = self.listFolder()
-            let settled = files.filter { self.creationDate($0) < self.launchDate }
-            let candidates = files.filter { self.isCandidate($0) }
-            DispatchQueue.main.async { self.adopt(files, settled, candidates) }
+            // An unreadable directory is not an empty directory. Replaying
+            // every old image after a transient error would leak old captures.
+            guard let files = self.listFolder() else {
+                DispatchQueue.main.async {
+                    self.listing = false
+                    if !self.stopped && self.missed { self.missed = false; self.refresh() }
+                }
+                return
+            }
+            let base = prior ?? Set(files.filter { self.creationDate($0) < self.launchDate }.map(\.path))
+            let candidates = files.filter { !base.contains($0.path) && self.isCandidate($0) }
+            var ready:[URL] = [], incomplete:Set<String> = []
+            for url in candidates {
+                if isRecording(url) || Self.completeImage(url) { ready.append(url) }
+                else { incomplete.insert(url.path) }
+            }
+            let loaded = ready, waiting = incomplete
+            DispatchQueue.main.async { self.adopt(files, loaded, waiting) }
         }
     }
 
     /// Takes a finished listing, reports what is new, then runs the listing
     /// that was asked for while this one was in flight.
-    private func adopt(_ files: [URL], _ settled: [URL], _ candidates: [URL]) {
+    private func adopt(_ files:[URL],_ ready:[URL],_ waiting:Set<String>) {
         listing = false
         guard !stopped else { return }
-        // The first listing adopts everything that was already there when the
-        // app launched. Later ones compare against the previous listing.
         let first = known == nil
-        let base = known ?? Set(settled.map(\.path))
-        for url in candidates where !base.contains(url.path) {
-            onNew(url)
+        var next = Set(files.map(\.path))
+        attempts = attempts.filter { waiting.contains($0.key) }
+        for path in waiting {
+            let n = attempts[path,default:0]+1
+            attempts[path] = n
+            if n <= 15 { next.remove(path) }
+            else { attempts[path] = nil }
         }
-        known = Set(files.map(\.path))
+        known = next
+        for url in ready { onNew(url) }
         if !first { onChange() }
         if missed {
             missed = false
             refresh()
+        } else if !attempts.isEmpty {
+            // Folder notifications are not guaranteed when a writer appends
+            // the remainder of an existing file.
+            let task = DispatchWorkItem { [weak self] in self?.refresh() }
+            pending?.cancel(); pending = task
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.4,execute:task)
         }
     }
-
-    private func listFolder() -> [URL] {
-        let urls = (try? FileManager.default.contentsOfDirectory(
-            at: folder, includingPropertiesForKeys: [.creationDateKey], options: [.skipsHiddenFiles])) ?? []
+    static func completeImage(_ url:URL) -> Bool {
+        guard let size = try? url.resourceValues(forKeys:[.fileSizeKey]).fileSize, size > 0,
+              size <= ShotRaster.limit, let source = CGImageSourceCreateWithURL(url as CFURL,nil),
+              ShotRaster.readable(source) else { return false }
+        return CGImageSourceGetStatusAtIndex(source,0) == .statusComplete
+    }
+    private func listFolder() -> [URL]? {
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at:folder,includingPropertiesForKeys:[.creationDateKey],options:[.skipsHiddenFiles]) else { return nil }
         return urls.sorted { creationDate($0) < creationDate($1) }
     }
 
@@ -169,12 +200,13 @@ final class ScreenshotWatcher {
     }
 
     private func isCandidate(_ url: URL) -> Bool {
+        guard !ShotStorage.isManaged(url), !ShotStorage.isLocalClipboardFile(url) else { return false }
         if isRecording(url) { return acceptsRecordings }
         guard Self.imageExtensions.contains(url.pathExtension.lowercased()) else { return false }
-        return onlyTaggedScreenshots ? isScreenCapture(url) : true
+        return onlyTaggedScreenshots ? Self.isScreenCapture(url) : true
     }
 
-    private func isScreenCapture(_ url: URL) -> Bool {
+    static func isScreenCapture(_ url: URL) -> Bool {
         url.withUnsafeFileSystemRepresentation { path in
             guard let path else { return false }
             return getxattr(path, "com.apple.metadata:kMDItemIsScreenCapture", nil, 0, 0, 0) >= 0

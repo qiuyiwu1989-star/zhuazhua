@@ -66,6 +66,7 @@ struct PeggedView: View {
         case .local: (symbol, color) = ("circle", .secondary)
         case .queued: (symbol, color) = ("clock", .secondary)
         case .syncing: (symbol, color) = ("arrow.triangle.2.circlepath.circle.fill", .blue)
+        case .missing: (symbol, color) = ("photo.badge.exclamationmark", .secondary)
         case .retry: (symbol, color) = ("exclamationmark.circle.fill", .orange)
         case .synced: (symbol, color) = ("checkmark.circle.fill", .green)
         }
@@ -114,9 +115,7 @@ struct PeggedView: View {
             .animation(pressed ? .easeInOut(duration: 0.45) : .spring(response: 0.3, dampingFraction: 0.6), value: pressed)
             .opacity(dragging ? 0.45 : 1)
             .overlay(alignment: .topLeading) {
-                // Drawn here, clicked through GrabView, which sits on top. A
-                // cross sends a file in Tendedero's folder to the Trash; for a
-                // file anywhere else it only hides it from the line.
+                // Clicks go through GrabView. Hiding the card preserves the original.
                 Image(systemName: "eye.slash")
                     .font(.system(size: 8, weight: .bold))
                     .foregroundStyle(.primary)

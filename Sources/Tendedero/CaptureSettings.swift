@@ -31,6 +31,9 @@ final class CaptureSettings {
         window?.makeKeyAndOrderFront(nil)
     }
     func hideForCapture() { window?.orderOut(nil); loginWindow?.orderOut(nil) }
+    func restoreSession() {
+        if VaultSync.shared.automatic { loginModel.load() }
+    }
     func login() {
         if loginWindow == nil {
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 660, height: 740),
@@ -72,6 +75,7 @@ struct CaptureSettingsView: View {
                 List(selection: $model.page) {
                     Section("设置") {
                         Label("通用", systemImage: "gearshape").tag(2)
+                        Label("截图与贴图", systemImage: "camera.viewfinder").tag(6)
                         Label("采集与显示", systemImage: "rectangle.topthird.inset.filled").tag(4)
                         Label("同步与存储", systemImage: "icloud").tag(1)
                         Label("快捷键", systemImage: "keyboard").tag(3)
@@ -91,6 +95,7 @@ struct CaptureSettingsView: View {
                 else if model.page == 1 { website }
                 else if model.page == 2 || model.page == 4 { preferences }
                 else if model.page == 3 { ScrollView { shortcutSettings } }
+                else if model.page == 6 { ShotSettings() }
                 else { about }
                 if model.page == 0 || model.page == 1 {
                     Divider()
@@ -114,6 +119,7 @@ struct CaptureSettingsView: View {
         case 3: "快捷键"
         case 4: "采集与显示"
         case 5: "关于爪爪"
+        case 6: "截图与贴图"
         default: "通用"
         }
     }
@@ -134,7 +140,8 @@ struct CaptureSettingsView: View {
                 ForEach(model.records) { r in
                     VStack(alignment: .leading, spacing: 4) {
                         Text(r.name).lineLimit(1)
-                        Text(r.state + (r.folderName.isEmpty ? "" : " · " + r.folderName))
+                        let folder = r.folder.isEmpty ? "" : model.workspaceName(for:r)
+                        Text("网站工作区 · " + r.workspaceStatus + (folder.isEmpty ? "" : " · " + folder))
                             .font(.caption).foregroundStyle(r.state == "已保存" ? .green : .secondary)
                         Text(vault.syncState(for: r).label)
                             .font(.caption).foregroundStyle(.secondary)
@@ -146,25 +153,34 @@ struct CaptureSettingsView: View {
                     if let img = NSImage(contentsOfFile: r.file) {
                         Image(nsImage: img).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: 175)
                     }
-                    Text(r.state).font(.headline)
-                    if let error = r.error { Text(error).foregroundStyle(.red).font(.caption) }
+                    let folder = model.workspaceName(for:r)
+                    Text("网站工作区 · " + r.workspaceStatus + (folder.isEmpty ? "" : " · " + folder)).font(.headline)
+                    if let error = r.error, r.originalAvailable {
+                        Text("上次保存失败 · " + error).foregroundStyle(.orange).font(.caption)
+                    }
+                    if !r.originalAvailable {
+                        Button("选择原图并恢复…",systemImage:"folder.badge.plus") { model.locate(r.id) }
+                    } else if r.requiresSync {
+                        Button("重试同步到知行档案") { vault.enqueue([r.id],model:model) }
+                            .disabled(vault.isSyncing(r.id))
+                    }
                     Text(vault.syncState(for: r).label).font(.callout).foregroundStyle(.secondary)
                     if vault.syncState(for: r) == .retry, let error = r.vaultError {
                         Text(error).foregroundStyle(.red).font(.caption)
                     }
                     TextField("标签，用逗号分隔", text: $tags)
                     TextEditor(text: $note).frame(minHeight: 70).border(.quaternary)
-                    Text("备注和标签会作为同工作区内的 Markdown 附件保存。").font(.caption).foregroundStyle(.secondary)
+                    Text(r.state == "已保存" ? "备注和标签可继续同步到知行档案。旧工作区附件不变。" : "保存到工作区时，备注和标签会作为 Markdown 附件保存。").font(.caption).foregroundStyle(.secondary)
                     HStack {
                         Button("保存备注") { model.edit(id, note: note, tags: tags) }
                         Spacer()
-                        Button(r.state == "待重试" ? "重试保存" : "保存到工作区") {
-                            model.edit(id, note: note, tags: tags)
+                        Button(r.canRetryWorkspace ? "重试保存到工作区" : "保存到工作区") {
+                            guard model.edit(id, note: note, tags: tags) else { return }
                             Task { await model.save(id) }
-                        }.buttonStyle(.borderedProminent)
-                    }.disabled(r.state == "正在上传" || r.state == "已保存")
+                        }.buttonStyle(.borderedProminent).disabled(r.state == "已保存" || !r.originalAvailable)
+                    }.disabled(r.state == "正在上传")
                     HStack {
-                        Button("查看本地原件") { NSWorkspace.shared.open(URL(fileURLWithPath: r.file)) }
+                        Button("查看本地原件") { NSWorkspace.shared.open(URL(fileURLWithPath: r.file)) }.disabled(!r.originalAvailable)
                         if r.state == "已保存" { Button("打开网站原件") { model.openRemote(r) } }
                     }
                 }.frame(maxWidth: .infinity)
@@ -181,10 +197,12 @@ struct CaptureSettingsView: View {
         let groups = Dictionary(grouping: model.records) { vault.syncState(for: $0) }
         let waiting = groups[.local, default: []]
         let retrying = groups[.retry, default: []]
+        let missing = groups[.missing, default: []]
         let queued = groups[.queued, default: []].count
         let syncing = groups[.syncing, default: []].count
         let synced = groups[.synced, default: []].count
         let hasWork = !waiting.isEmpty || !retrying.isEmpty
+        let workspaceRetries = model.workspaceRetries
         return Form {
             Section("知行档案 · 爪爪收件箱") {
                 Label(vault.connected ? "同步已连接" : "尚未连接同步，请先登录", systemImage: vault.connected ? "checkmark.circle.fill" : "circle.dashed")
@@ -204,7 +222,9 @@ struct CaptureSettingsView: View {
                 if !vault.connectionMessage.isEmpty {
                     Text(vault.connectionMessage).font(.callout).textSelection(.enabled)
                 }
-                Toggle("自动同步新采集和后续整理到知行档案", isOn: $vault.automatic).disabled(!vault.connected)
+                Text(vault.automatic ? vault.libraryStatus : "跨设备同步已暂停").textSelection(.enabled)
+                Button("立即同步资料库") { Task { await LibrarySync.shared.run() } }.disabled(!vault.automatic)
+                Toggle("自动同步图片、非空笔记、划线、批注和主题到知行档案", isOn: $vault.automatic).disabled(!vault.connected)
                 HStack {
                     Button(vault.busy ? "正在同步…" : "同步待处理图片") {
                         vault.enqueue((waiting + retrying).map(\.id), model: model)
@@ -212,12 +232,18 @@ struct CaptureSettingsView: View {
                     Button("打开知行档案收件箱") { vault.openInbox() }
                 }
                 Text("待同步 \(waiting.count) 张 · 待重试 \(retrying.count) 张 · 已同步 \(synced) 张").font(.callout)
+                if let first = missing.first {
+                    HStack {
+                        Label("原图缺失 \(missing.count) 张，已保留记录",systemImage:"questionmark.folder")
+                        Button("查看并找回…") { model.selection = first.id; model.page = 0 }
+                    }.font(.callout)
+                }
                 if vault.busy {
                     Text("排队中 \(queued) 张 · 正在同步 \(syncing) 张")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 Text(vault.message).font(.caption).textSelection(.enabled)
-                Text("原图、OCR、备注、标签和采集时间一起同步；同一原图重复提交不会新增记录。网站需登录查看。").font(.caption).foregroundStyle(.secondary)
+                Text("资料库中的图片、识别文字、备注、标签和采集时间一起同步。相同图片只存一份。截图标注前的本机底图、可编辑图层和来源应用不会上传。").font(.caption).foregroundStyle(.secondary)
             }
             Section("原有网站工作区（兼容）") {
                 Text("https://qiuyiwu.com").textSelection(.enabled)
@@ -226,7 +252,14 @@ struct CaptureSettingsView: View {
                     Button("读取工作区") { Task { await model.refreshFolders() } }.disabled(model.working)
                     if model.working { ProgressView().controlSize(.small) }
                 }
-                Text("在网站原有页面登录；登录会话由 macOS WebKit 管理，不保存密码。").font(.caption).foregroundStyle(.secondary)
+                if let first = workspaceRetries.first {
+                    HStack {
+                        Label("工作区另有 \(workspaceRetries.count) 张待重试",systemImage:"arrow.clockwise.circle")
+                            .foregroundStyle(.orange)
+                        Button("查看待重试图片…") { model.selection = first.id; model.page = 0 }
+                    }
+                }
+                Text("工作区单独保存图片，不影响上方个人库的同步状态。登录会话由 macOS WebKit 管理，爪爪不保存密码。").font(.caption).foregroundStyle(.secondary)
             }
             Section("默认保存位置") {
                 Picker("工作区文件夹", selection: $model.selectedFolder) {
@@ -265,7 +298,7 @@ struct CaptureSettingsView: View {
                 Divider()
             }
             Text(shortcuts.message).foregroundStyle(.secondary).textSelection(.enabled)
-            Text("区域截图调用 macOS 选区工具，Escape 取消。系统原有的 ⌘⇧3 / ⌘⇧4 / ⌘⇧5 不会被改动；尽量避免使用这些已被系统占用的组合键。")
+            Text("区域截图时按空格切换窗口，按 Esc 取消。Mac 的 ⌘⇧3、⌘⇧4、⌘⇧5 继续使用系统截图。")
                 .font(.callout).foregroundStyle(.secondary)
             Spacer()
         }.padding(.top, 12).disabled(shortcuts.recording)
@@ -292,6 +325,8 @@ struct CaptureSettingsView: View {
             Section("采集") {
                 Toggle("接管系统截图保存位置", isOn: $inbox)
                 Toggle("收集剪贴板中的图片", isOn: $clipboard)
+                Text("自动收集的剪贴板图片只进入本机收纳栏。手动拖入、粘贴到资料库或普通截图时，按同步设置处理。")
+                    .font(.caption).foregroundStyle(.secondary)
                 Button("添加监听文件夹…") { CaptureSettings.shared.onFolder?() }
                 ForEach(AppDelegate.extraFolders, id: \.path) { url in
                     HStack {

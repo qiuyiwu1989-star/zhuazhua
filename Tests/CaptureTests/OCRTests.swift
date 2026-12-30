@@ -21,8 +21,8 @@ final class OCRTests: XCTestCase {
     }
     func testMissingImageFailsRatherThanEmptySuccess() async {
         do {
-            _ = try await CaptureOCR.shared.recognize(file: "/nonexistent/capture-test.png")
+            _ = try await CaptureOCR().recognize(file: "/nonexistent/capture-test.png")
             XCTFail("Missing image must report failure")
-        } catch { }
+        } catch { XCTAssertFalse(error.localizedDescription.isEmpty) }
     }
 }

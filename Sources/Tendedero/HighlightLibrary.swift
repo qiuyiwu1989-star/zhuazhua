@@ -42,7 +42,7 @@ struct Highlight: Codable, Identifiable, Equatable, Sendable {
         case "ambiguous": return "无法唯一定位"
         case "missing": return "暂未匹配原文"
         case "unavailable": return "暂无本机对话归档"
-        default: return canMatch ? "待匹配" : "仅存本机"
+        default: return canMatch ? "待匹配" : "已收藏"
         }
     }
     func matches(_ keyword: String) -> Bool {
@@ -206,6 +206,7 @@ struct HighlightDisk {
             _ = try disk.read(file)
             try FileManager.default.trashItem(at: file, resultingItemURL: nil)
             items.removeAll { $0.id == id }
+            if self === Self.shared { LibrarySync.shared.mark("quote:"+id) }
             return true
         } catch { self.error = "无法移到废纸篓"; return false }
     }
@@ -236,5 +237,20 @@ struct HighlightDisk {
                 _ = self.update(fresh)
             }
         }
+    }
+}
+extension HighlightLibrary {
+    func receive(_ id:String,_ value:String) throws {
+        let current = record(id)
+        if value.isEmpty {
+            if current != nil && !remove(id) { throw CocoaError(.fileWriteUnknown) }
+            return
+        }
+        var q = try decodeSync(Highlight.self,value)
+        guard q.id == id, !q.text.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+        q.context = current?.context
+        q.matchState = current?.matchState
+        try disk.write(q,new: current == nil)
+        reload(resolve:false)
     }
 }

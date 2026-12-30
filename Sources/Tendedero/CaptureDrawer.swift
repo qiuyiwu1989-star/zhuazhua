@@ -89,7 +89,7 @@ struct CaptureDrawerView: View {
                     TextField("为选中图片添加标签", text: $batchTag).textFieldStyle(.roundedBorder).focused($tagFocused)
                     Button("添加标签") {
                         undoTags = [:]
-                        for record in model.records where selected.contains(record.id) && record.state != "已保存" && record.state != "正在上传" {
+                        for record in model.records where selected.contains(record.id) && record.state != "正在上传" {
                             if model.edit(record.id, note: record.note, tags: CaptureTags.merge(record.tags, batchTag)) { undoTags[record.id] = record.tags }
                         }
                         feedback = "已处理 \(undoTags.count) 张，跳过 \(selected.count - undoTags.count) 张；可撤销标签。"
@@ -139,6 +139,9 @@ struct CaptureDrawerView: View {
                             }
                             .padding(organizing ? 10 : 0).background(selected.contains(record.id) ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
                             .contextMenu {
+                                Button("标注副本…",systemImage:"pencil.tip") { ShotStudio.shared.edit(URL(fileURLWithPath:record.file)) }
+                                Button("贴到桌面",systemImage:"pin") { ShotPins.shared.pin(URL(fileURLWithPath:record.file)) }
+                                Divider()
                                 Button {
                                     NSWorkspace.shared.open(URL(fileURLWithPath: record.file))
                                 } label: { Label("打开原图", systemImage: "arrow.up.right.square") }
@@ -154,7 +157,7 @@ struct CaptureDrawerView: View {
                                     .disabled(model.recognizing.contains(record.id))
                                 Button("查看与编辑备注") { preview = record }
                                 Button("复制图片") {
-                                    if let image = NSImage(contentsOfFile: record.file) { NSPasteboard.general.clearContents(); NSPasteboard.general.writeObjects([image]) }
+                                    if let data = try? ShotRaster.load(URL(fileURLWithPath:record.file)), let png = try? ShotRaster.png(ShotRaster.image(data)) { ShotClipboard.put(png) }
                                 }
                             }
                         }
@@ -201,7 +204,7 @@ struct CaptureDetail: View {
     @FocusState private var browsing: Bool
     private var record: CaptureRecord? { model.records.first { $0.id == recordID } }
     private var dirty: Bool { record.map { $0.note != note || $0.tags != tags } ?? false }
-    private var locked: Bool { record?.state == "已保存" || record?.state == "正在上传" }
+    private var locked: Bool { record?.state == "正在上传" }
     private var index: Int { ids.firstIndex(of: recordID) ?? 0 }
     private func load() { note = record?.note ?? ""; tags = record?.tags ?? ""; result = "" }
     private func move(_ offset: Int) {
@@ -218,8 +221,26 @@ struct CaptureDetail: View {
                 Button("关闭") { close() }.disabled(dirty)
             }
             if let record {
-                Text(record.name).lineLimit(1)
-                if let image = NSImage(contentsOfFile: record.file) { Image(nsImage: image).resizable().scaledToFit().frame(maxHeight: .infinity) }
+                HStack {
+                    VStack(alignment:.leading) {
+                        Text(record.name).lineLimit(1)
+                        if let source = record.shotOrigin { Text(source.label).font(.caption).foregroundStyle(.secondary) }
+                    }
+                    Spacer()
+                    if record.originalAvailable {
+                        Button("标注副本",systemImage:"pencil.tip") { ShotStudio.shared.edit(URL(fileURLWithPath:record.file)) }
+                        Button("贴图",systemImage:"pin") { ShotPins.shared.pin(URL(fileURLWithPath:record.file)) }
+                    }
+                }
+                if let image = NSImage(contentsOfFile: record.file) {
+                    Image(nsImage: image).resizable().scaledToFit().frame(maxHeight: .infinity)
+                } else {
+                    ContentUnavailableView {
+                        Label("原图缺失",systemImage:"questionmark.folder")
+                    } description: {
+                        Text("记录和已有的文字仍保留。可从备份选择完全一致的文件恢复。")
+                    } actions: { Button("找回原图…") { model.locate(record.id) } }
+                }
                 HStack(alignment: .top) {
                     VStack(alignment: .leading) {
                         Text("备注")
@@ -240,7 +261,7 @@ struct CaptureDetail: View {
                         ScrollView { Text(record.ocrText ?? "").textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(height: 120)
                     }.frame(maxWidth: .infinity)
                 }
-                if locked { Text("此记录已上传或正在上传，暂不支持修改。").font(.caption) }
+                if locked { Text("此记录正在保存到工作区，请稍后再修改。").font(.caption) }
             }
         }
         .padding(16).frame(minWidth: 660, idealWidth: 900, minHeight: 480, idealHeight: 680)

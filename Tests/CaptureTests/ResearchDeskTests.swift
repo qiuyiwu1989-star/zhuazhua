@@ -22,6 +22,7 @@ final class ResearchDeskTests: XCTestCase {
         XCTAssertEqual(page.rows.map(\.id),["picture:p50","picture:p49","picture:p48","picture:p47"])
         XCTAssertTrue(page.gallery)
         XCTAssertTrue(page.hasMore)
+        XCTAssertEqual(page.total,50)
         XCTAssertEqual(SimplePage(sorted,query:"",expanded:true).rows.count,50)
         let search = SimplePage(LibraryItem.results(images,query:"研究"),query:"研究",expanded:false)
         XCTAssertEqual(search.rows.count,50)

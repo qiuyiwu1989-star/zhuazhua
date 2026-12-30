@@ -112,3 +112,9 @@ func finishRun(suites: Int, expected: Int) {
     print("Standalone Swift result: \(suites) suites, \(runs)/\(expected) tests, \(checks) assertions, \(failures) failures")
     guard expected > 0, runs == expected, failures == 0 else { exit(1) }
 }
+
+@MainActor
+func XCTAssertNoThrow<T>(_ expression:@autoclosure () throws -> T,file:StaticString = #fileID,line:UInt = #line) {
+    checks += 1
+    do { _ = try expression() } catch { XCTFail("Unexpected error \(error)",file:file,line:line) }
+}

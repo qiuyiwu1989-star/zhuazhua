@@ -375,7 +375,7 @@ struct ResearchDesk: View {
             }.markDropFrame("viewport")
             Divider().padding(.horizontal,9)
             HStack(spacing:7) {
-                Label("本机主题",systemImage:"lock").font(.caption).foregroundStyle(.secondary)
+                Label("研究主题",systemImage:"lock").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button { CaptureSettings.shared.show();pictures.page = 3 } label:{ Image(systemName:"gearshape") }
                     .buttonStyle(.plain).help("划线与快捷键").accessibilityLabel("划线与快捷键")

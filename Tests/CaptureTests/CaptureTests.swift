@@ -1,5 +1,6 @@
 import XCTest
 import Foundation
+import AppKit
 @testable import Tendedero
 
 final class StubProtocol: URLProtocol {
@@ -20,9 +21,16 @@ final class StubProtocol: URLProtocol {
 }
 @MainActor
 final class CaptureTests: XCTestCase {
+    private func imageData() throws -> Data {
+        let ctx = try XCTUnwrap(ShotDrawing.context(width:12,height:12))
+        ctx.setFillColor(CGColor(srgbRed:0.2,green:0.7,blue:0.2,alpha:1))
+        ctx.fill(CGRect(x:0,y:0,width:12,height:12))
+        return try ShotRaster.png(XCTUnwrap(ctx.makeImage()))
+    }
     private func fixture() throws -> (WebsiteCapture, URL, UserDefaults) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at:root) }
         let defaults = UserDefaults(suiteName: UUID().uuidString)!
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [StubProtocol.self]
         let model = WebsiteCapture(storage: root, preferences: defaults,
@@ -32,7 +40,7 @@ final class CaptureTests: XCTestCase {
     func testLocalCopySurvivesSourceRemovalAndRestart() throws {
         let (model, root, defaults) = try fixture()
         let source = root.appendingPathComponent("input.png")
-        try Data("fixture image".utf8).write(to: source)
+        try imageData().write(to: source)
         let id = try XCTUnwrap(model.stage(source))
         XCTAssertEqual(model.stage(source), id)
         XCTAssertEqual(model.records.count, 1)
@@ -44,14 +52,14 @@ final class CaptureTests: XCTestCase {
     func testPlacementFailureRetryDoesNotReupload() async throws {
         let (model, root, _) = try fixture()
         let source = root.appendingPathComponent("input.png")
-        try Data("fixture image".utf8).write(to: source)
+        try imageData().write(to: source)
         let id = try XCTUnwrap(model.stage(source))
         model.selectedFolder = "f-test"
         var uploads = 0; var placements = 0
         StubProtocol.handler = { request in
             if request.url!.path.hasSuffix("/upload") {
                 uploads += 1
-                return (200, ["ok": true, "files": [["ok": true, "digest": String(repeating: "a", count: 64)]]])
+                return (200, ["ok": true, "files": [["ok": true, "digest": id]]])
             }
             placements += 1
             return placements == 1 ? (500, ["error": "failed"]) : (200, ["ok": true, "moved": 1])
@@ -67,7 +75,7 @@ final class CaptureTests: XCTestCase {
     func testExpiredLoginAndPerFileFailureStayRetryable() async throws {
         let (model, root, _) = try fixture()
         let source = root.appendingPathComponent("input.png")
-        try Data("fixture image".utf8).write(to: source)
+        try imageData().write(to: source)
         let id = try XCTUnwrap(model.stage(source)); model.selectedFolder = "f-test"
         StubProtocol.handler = { _ in (302, [:]) }
         await model.save(id)
@@ -81,14 +89,17 @@ final class CaptureTests: XCTestCase {
     func testNotesAreUploadedAndPlacedTogether() async throws {
         let (model, root, _) = try fixture()
         let source = root.appendingPathComponent("input.png")
-        try Data("fixture".utf8).write(to: source)
+        try imageData().write(to: source)
         let id = try XCTUnwrap(model.stage(source)); model.selectedFolder = "f-test"
         model.edit(id, note: "我的备注", tags: "课程")
+        let stamp = ISO8601DateFormatter().string(from:model.records[0].created)
+        let md = "# 桌面采集备注\n\n图片标识：\(id)\n\n采集时间：\(stamp)\n\n标签：课程\n\n我的备注\n"
+        let noteID = ShotRaster.digest(Data(md.utf8))
         var uploads = 0
         StubProtocol.handler = { req in
             if req.url!.path.hasSuffix("/upload") {
                 uploads += 1
-                return (200, ["ok": true, "files": [["ok": true, "digest": String(repeating: uploads == 1 ? "a" : "b", count: 64)]]])
+                return (200, ["ok": true, "files": [["ok": true, "digest": uploads == 1 ? id : noteID]]])
             }
             return (200, ["ok": true, "moved": 2])
         }
@@ -97,12 +108,86 @@ final class CaptureTests: XCTestCase {
         XCTAssertEqual(model.records[0].state, "已保存")
         XCTAssertNotNil(model.records[0].noteDigest)
     }
+    func testWorkspaceFailureStaysSeparateAndMissingOriginalIsNotRetried() async throws {
+        let (model, _, _) = try fixture()
+        let row = try model.store(imageData(),source:nil,name:"fixture",origin:nil,allowAutomatic:false)
+        model.records[0].vaultSyncedAt = Date()
+        model.selectedFolder = "archive"
+        model.records[0].folder = "archive"
+        model.records[0].folderName = "archive"
+        XCTAssertEqual(model.workspaceName(for:model.records[0]),"已选工作区")
+        model.folders = [CaptureFolder(id:"archive",name:"原工作区")]
+        model.selectedFolder = "different"
+        XCTAssertEqual(model.workspaceName(for:model.records[0]),"原工作区")
+        var requests = 0
+        StubProtocol.handler = { _ in requests += 1; return (401,[:]) }
+        await model.save(row.id)
+        XCTAssertEqual(model.workspaceRetries.map(\.id),[row.id])
+        XCTAssertEqual(model.records[0].folderName,"原工作区")
+        XCTAssertFalse(model.records[0].requiresSync)
+        try FileManager.default.removeItem(atPath:row.file)
+        XCTAssertTrue(model.workspaceRetries.isEmpty)
+        XCTAssertEqual(model.records[0].workspaceStatus,"需先找回原图")
+        await model.save(row.id)
+        XCTAssertEqual(requests,1)
+        XCTAssertEqual(model.records[0].state,"待重试")
+        XCTAssertEqual(model.records[0].folder,"archive")
+    }
+
+    func testWorkspaceRejectsMismatchedImageReceiptAndRecovers() async throws {
+        let (model, _, _) = try fixture()
+        let row = try model.store(imageData(),source:nil,name:"fixture",origin:nil,allowAutomatic:false)
+        model.selectedFolder = "archive"
+        var uploads = 0, placements = 0
+        let wrong = String(repeating:"b",count:64)
+        model.records[0].digest = wrong
+        StubProtocol.handler = { request in
+            if request.url!.path.hasSuffix("/upload") {
+                uploads += 1
+                return (200,["ok":true,"files":[["ok":true,"digest": uploads == 1 ? wrong : row.id]]])
+            }
+            placements += 1
+            return (200,["ok":true,"moved":1])
+        }
+        await model.save(row.id)
+        XCTAssertEqual(model.records[0].state,"待重试")
+        XCTAssertEqual(placements,0)
+        XCTAssertTrue(model.records[0].error?.contains("不符") == true)
+        await model.save(row.id)
+        XCTAssertEqual(uploads,2)
+        XCTAssertEqual(placements,1)
+        XCTAssertEqual(model.records[0].digest,row.id)
+        XCTAssertEqual(model.records[0].state,"已保存")
+        XCTAssertTrue(model.workspaceRetries.isEmpty)
+    }
+
+    func testWorkspaceMismatchedNoteReceiptDoesNotPlaceWrongAttachment() async throws {
+        let (model, _, _) = try fixture()
+        let row = try model.store(imageData(),source:nil,name:"fixture",origin:nil,allowAutomatic:false)
+        model.selectedFolder = "archive"
+        model.edit(row.id,note:"updated",tags:"")
+        model.records[0].noteDigest = String(repeating:"b",count:64)
+        var uploads = 0, placements = 0
+        StubProtocol.handler = { request in
+            if request.url!.path.hasSuffix("/upload") {
+                uploads += 1
+                return (200,["ok":true,"files":[["ok":true,"digest":row.id]]])
+            }
+            placements += 1
+            return (200,["ok":true,"moved":2])
+        }
+        await model.save(row.id)
+        XCTAssertEqual(uploads,2)
+        XCTAssertEqual(placements,0)
+        XCTAssertEqual(model.records[0].state,"待重试")
+        XCTAssertEqual(model.records[0].digest,row.id)
+    }
     func testCorruptLedgerIsNotOverwritten() throws {
         let (_, root, defaults) = try fixture()
         let ledger = root.appendingPathComponent("captures.json")
         let broken = Data("broken".utf8); try broken.write(to: ledger)
         let model = WebsiteCapture(storage: root, preferences: defaults, cookies: { [] })
-        let source = root.appendingPathComponent("input.png"); try Data("fixture".utf8).write(to: source)
+        let source = root.appendingPathComponent("input.png"); try imageData().write(to: source)
         XCTAssertNil(model.stage(source))
         XCTAssertEqual(try Data(contentsOf: ledger), broken)
     }

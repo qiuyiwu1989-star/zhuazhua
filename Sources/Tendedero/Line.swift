@@ -76,15 +76,18 @@ final class Line: ObservableObject {
     // MARK: Hanging and dropping
 
     @discardableResult
-    func hang(_ url: URL, quietly: Bool = false, flying: Bool = false) -> UUID? {
-        guard !items.contains(where: { $0.url == url && !$0.falling }),
+    func hang(_ url: URL, quietly: Bool = false, flying: Bool = false, archived: Bool = false) -> UUID? {
+        guard !ShotStorage.standard.owns(url), !items.contains(where: { $0.url == url && !$0.falling }),
               let thumb = makeThumbnail(url) else { return nil }
         var item = Pegged(url: url, thumb: thumb)
         item.flying = flying
         items.append(item)
-        if !isRecording(url) {
+        if !archived && !isRecording(url) && !ShotStorage.isLocalClipboardFile(url) {
             let captures = WebsiteCapture.shared
-            let saved = captures.stage(url) != nil
+            let system = ScreenshotWatcher.isScreenCapture(url)
+            let origin: ShotOrigin? = system ? ShotOrigin(kind:nil,app:nil,captured:(try? url.resourceValues(forKeys:[.creationDateKey]).creationDate) ?? Date()) : nil
+            let saved = captures.stage(url,origin:origin) != nil
+            if !quietly, saved, system, ShotPreferences.copySystem { ShotClipboard.copySystemFile(url) }
             if !quietly {
                 CaptureImport.shared.report(saved ? "已保存到本机" : "未收进图库 · 原文件仍在",
                                             dismissAfter: saved ? 5 : 9)
@@ -164,6 +167,7 @@ final class Line: ObservableObject {
     func copy(_ id: UUID) {
         guard let item = items.first(where: { $0.id == id }) else { return }
         let entry = NSPasteboardItem()
+        if !item.isRecording { entry.setString("1",forType:ShotClipboard.marker) }
         // A recording is copied as the file, which apps paste as the video.
         if !item.isRecording, let png = pngData(item.url) { entry.setData(png, forType: .png) }
         entry.setString(item.url.absoluteString, forType: .fileURL)
@@ -188,6 +192,7 @@ final class Line: ObservableObject {
     @discardableResult
     func trash(_ id: UUID, quietly: Bool = false) -> Bool {
         guard let item = items.first(where: { $0.id == id }) else { return false }
+        if ShotStorage.isManaged(item.url) { discard(id,quietly:quietly); return true }
         do {
             try FileManager.default.trashItem(at: item.url, resultingItemURL: nil)
             log.notice("Trashed \(item.url.lastPathComponent, privacy: .public)")
@@ -273,14 +278,13 @@ final class Line: ObservableObject {
         return candidate
     }
 
-    /// Long press: open the photo in the system Markup editor. Markup does
-    /// not edit video, so a recording opens in the trimming editor instead.
+    /// Images are edited as copies. Recordings keep the system trimming editor.
     func markup(_ id: UUID) {
         guard let item = items.first(where: { $0.id == id }) else { return }
         if item.isRecording {
             Trim.shared.edit(item.url, size: item.thumb.size)
         } else {
-            Markup.shared.edit(item.url)
+            ShotStudio.shared.edit(item.url)
         }
     }
 
@@ -336,7 +340,7 @@ final class Line: ObservableObject {
         let paths = UserDefaults.standard.stringArray(forKey: storeKey) ?? []
         for path in paths where FileManager.default.fileExists(atPath: path) {
             let url = URL(fileURLWithPath: path)
-            guard !items.contains(where: { $0.url == url }), let thumb = makeThumbnail(url) else { continue }
+            guard !ShotStorage.standard.owns(url), !items.contains(where: { $0.url == url }), let thumb = makeThumbnail(url) else { continue }
             items.append(Pegged(url: url, thumb: thumb))
         }
     }

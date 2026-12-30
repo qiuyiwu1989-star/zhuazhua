@@ -23,7 +23,8 @@ final class ShortcutTests: XCTestCase {
         XCTAssertNil(CaptureShortcuts.conflict(Shortcut(keyCode: value.keyCode, modifiers: [.command, .option], key: "s"), excluding: .line, defaults: defaults))
     }
     func testSystemScreenshotKeysAreProtected() {
-        for code in [kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5] {
+        for code in [kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5, kVK_ANSI_6] {
+            XCTAssertTrue(CaptureShortcuts.isSystemScreenshot(Shortcut(keyCode:code,modifiers:[.control,.command,.shift],key:"4")))
             XCTAssertTrue(CaptureShortcuts.isSystemScreenshot(Shortcut(keyCode: code, modifiers: [.command, .shift], key: "4")))
         }
         XCTAssertFalse(CaptureShortcuts.isSystemScreenshot(CaptureAction.region.standard!))

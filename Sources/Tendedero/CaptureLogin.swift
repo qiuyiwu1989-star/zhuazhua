@@ -8,7 +8,7 @@ import WebKit
 final class CaptureLoginModel: NSObject, ObservableObject, WKNavigationDelegate, NSWindowDelegate {
     let web = WKWebView(frame: .zero)
     @Published var loading = false
-    @Published var connected = false
+    @Published var waitingForValidation = false
     @Published var message = "在下方网站页面登录；爪爪不会保存密码。"
     private var deadline: Task<Void, Never>?
     private static let loginURL = URL(string: "https://qiuyiwu.com/admin/login.html?next=/api/inside/whoami")!
@@ -19,7 +19,7 @@ final class CaptureLoginModel: NSObject, ObservableObject, WKNavigationDelegate,
     }
     func load() {
         stop()
-        connected = false
+        waitingForValidation = false
         web.load(URLRequest(url: Self.loginURL, timeoutInterval: 20))
     }
     func stop() {
@@ -29,6 +29,7 @@ final class CaptureLoginModel: NSObject, ObservableObject, WKNavigationDelegate,
     }
     func windowWillClose(_ notification: Notification) { stop() }
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        waitingForValidation = webView.url?.path == "/api/inside/whoami"
         deadline?.cancel()
         loading = true
         message = "正在加载网站…本地设置仍可使用。"
@@ -41,6 +42,7 @@ final class CaptureLoginModel: NSObject, ObservableObject, WKNavigationDelegate,
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         deadline?.cancel(); deadline = nil; loading = false
+        waitingForValidation = webView.url?.path == "/api/inside/whoami"
         message = "页面已加载，正在验证同步连接…"
         Task { await connect() }
     }
@@ -55,8 +57,9 @@ final class CaptureLoginModel: NSObject, ObservableObject, WKNavigationDelegate,
         stop(); message = "登录页面已停止响应，请点击重试。"
     }
     func connect() async {
-        connected = await VaultSync.shared.connectWebsite()
+        let connected = await VaultSync.shared.connectWebsite()
         message = VaultSync.shared.connectionMessage
+        if connected { await LibrarySync.shared.run() }
     }
     func openBrowser() { NSWorkspace.shared.open(Self.loginURL) }
 }
@@ -84,24 +87,34 @@ struct CaptureLoginView: View {
             Text(model.message).font(.callout).foregroundStyle(.secondary)
             Text("请在此窗口登录，完成后会自动验证同步权限；无需导入连接文件。").font(.caption).foregroundStyle(.secondary)
             Divider()
-            if model.connected && vault.sessionConnected {
+            if vault.sessionConnected {
                 VStack(spacing: 16) {
                     Image(systemName: "checkmark.icloud.fill").font(.system(size: 48)).foregroundStyle(.green)
                     Text("已登录，同步连接正常").font(.title2)
-                    Text("待同步 \(capture.records.filter { $0.vaultSyncedAt == nil || $0.vaultError != nil }.count) 张 · 已同步 \(capture.records.filter { $0.vaultSyncedAt != nil && $0.vaultError == nil }.count) 张")
-                    Toggle("自动同步新采集和后续整理", isOn: $vault.automatic).fixedSize()
+                    Text("待同步 \(capture.records.filter { $0.readyForSync }.count) 张 · 已同步 \(capture.records.filter { !$0.requiresSync && $0.originalAvailable }.count) 张")
+                    Toggle("同步已有及新增图片、非空笔记、划线、批注和主题", isOn: $vault.automatic).fixedSize()
+                    if vault.automatic { Text(vault.libraryStatus) }
                     Text(vault.message).font(.callout)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                LoginWebView(web: model.web).frame(maxWidth: .infinity, maxHeight: .infinity)
+                LoginWebView(web:model.web).frame(maxWidth:.infinity,maxHeight:.infinity)
+                    .overlay {
+                        if model.waitingForValidation {
+                            VStack(spacing:12) {
+                                Image(systemName:"person.crop.circle.badge.checkmark").font(.largeTitle)
+                                Text(vault.connecting || model.loading ? "正在核对同步权限…" : "请检查登录和同步权限")
+                                Text(model.message).font(.callout).foregroundStyle(.secondary)
+                            }.frame(maxWidth:.infinity,maxHeight:.infinity).background(.background)
+                        }
+                    }
             }
             Divider()
             HStack {
-                Text(capture.message).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                Text(vault.sessionConnected ? "网站会话已验证" : "仅此窗口的登录会话可用于爪爪同步").font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 Spacer()
-                if model.connected && vault.sessionConnected {
+                if vault.sessionConnected {
                     Button(vault.busy ? "正在同步…" : "同步所有待同步图片") {
-                        vault.enqueue(capture.records.filter { $0.vaultSyncedAt == nil || $0.vaultError != nil }.map(\.id), model: capture)
+                        vault.enqueue(capture.records.filter { $0.readyForSync }.map(\.id), model: capture)
                     }.disabled(vault.busy)
                 } else {
                     Button(vault.connecting ? "正在验证…" : "登录完成，连接同步") {

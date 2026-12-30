@@ -61,9 +61,7 @@ final class CaptureImport: ObservableObject {
         if let format = Self.supportedExtension(CGImageSourceCreateWithData(data as CFData, nil)) {
             bytes = data
             fileExtension = format
-        } else if let image = NSImage(data: data), let tiff = image.tiffRepresentation,
-                  let bitmap = NSBitmapImageRep(data: tiff), let png = bitmap.representation(using: .png, properties: [:]),
-                  png.count <= Self.maxImageBytes {
+        } else if let image = try? ShotRaster.image(data), let png = try? ShotRaster.png(image) {
             bytes = png
             fileExtension = "png"
         } else {
@@ -82,7 +80,7 @@ final class CaptureImport: ObservableObject {
     }
 
     static func supportedExtension(_ source: CGImageSource?) -> String? {
-        guard let source, CGImageSourceGetCount(source) > 0,
+        guard let source, ShotRaster.readable(source),
               let type = CGImageSourceGetType(source) as String? else { return nil }
         return [UTType.png.identifier: "png", UTType.jpeg.identifier: "jpg", UTType.gif.identifier: "gif",
                 UTType.webP.identifier: "webp", UTType.tiff.identifier: "tiff"][type]
@@ -90,6 +88,7 @@ final class CaptureImport: ObservableObject {
 
     @discardableResult
     func file(_ url: URL, allowNotes: Bool = true, uploadImmediately: Bool = false) -> Bool {
+        guard !ShotStorage.standard.owns(url) else { report("私密截图只保存在本机"); return false }
         if allowNotes && ["md", "txt", "markdown"].contains(url.pathExtension.lowercased()) {
             Notes.shared.importFile(url)
             return true
@@ -113,6 +112,10 @@ final class CaptureImport: ObservableObject {
 
     @discardableResult
     func paste(_ board: NSPasteboard, imagesOnly: Bool = false, uploadImmediately: Bool = false) -> Bool {
+        if board.types?.contains(ShotClipboard.transient) == true && board.types?.contains(ShotClipboard.marker) == true {
+            report("临时截图只保留在本机剪贴板，不会加入同步列表")
+            return false
+        }
         if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
             if uploadImmediately && urls.count != 1 {
                 report("双击同步一次处理一张图片")
@@ -124,11 +127,8 @@ final class CaptureImport: ObservableObject {
             }
             return saved
         }
-        if let png = board.data(forType: .png) { return accept(png, uploadImmediately: uploadImmediately) }
-        if let image = NSImage(pasteboard: board), let data = image.tiffRepresentation {
-            // TIFF supplied by AppKit is an intermediate representation for the clipboard.
-            let png = NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:]) ?? data
-            return accept(png, uploadImmediately: uploadImmediately)
+        if let bytes = ShotRaster.clipboardBytes(board) {
+            return accept(bytes, uploadImmediately: uploadImmediately)
         }
         if !imagesOnly, let text = board.string(forType: .string), !text.isEmpty {
             Notes.shared.create(text)

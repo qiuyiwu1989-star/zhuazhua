@@ -47,6 +47,17 @@ struct GrabArea: NSViewRepresentable {
             let menu = NSMenu()
             // Items say themselves whether they can be used.
             menu.autoenablesItems = false
+            if let record = WebsiteCapture.shared.records.first(where:{ $0.source == item.url.path || $0.file == item.url.path }) {
+                let state = VaultSync.shared.syncState(for:record)
+                let status = ClosureMenuItem(state.label) { CaptureSettings.shared.show(collection:true,recordID:record.id) }
+                menu.addItem(status)
+                if state == .retry || state == .local {
+                    menu.addItem(ClosureMenuItem("同步到知行档案") {
+                        if VaultSync.shared.connected { VaultSync.shared.enqueue([record.id],model:WebsiteCapture.shared) }
+                        else { CaptureSettings.shared.login() }
+                    })
+                }
+            }
             menu.addItem(ClosureMenuItem("保存到网站工作区…") {
                 let recordID = WebsiteCapture.shared.stage(item.url)
                 CaptureSettings.shared.show(collection: true, recordID: recordID)
@@ -56,7 +67,8 @@ struct GrabArea: NSViewRepresentable {
             menu.addItem(ClosureMenuItem(L("Open")) { line.open(id) })
             menu.addItem(ClosureMenuItem("快速预览（双击图片）") { line.quickLook(id) })
             if !isRecording {
-                menu.addItem(ClosureMenuItem(L("Markup")) { line.markup(id) })
+                menu.addItem(ClosureMenuItem("标注副本…") { line.markup(id) })
+                menu.addItem(ClosureMenuItem("贴到桌面") { ShotPins.shared.pin(item.url) })
             }
             menu.addItem(ClosureMenuItem(L("Show in Finder")) { line.reveal(id) })
             let inInbox = line.isInInbox(id)
@@ -64,7 +76,7 @@ struct GrabArea: NSViewRepresentable {
                 menu.addItem(ClosureMenuItem(L("Save to Desktop")) { line.saveToDesktop(id) })
             }
             menu.addItem(.separator())
-            if inInbox {
+            if inInbox || ShotStorage.isManaged(item.url) {
                 menu.addItem(ClosureMenuItem("从收纳栏移除（保留原件）") { line.discard(id) })
             } else {
                 menu.addItem(ClosureMenuItem(L("Take down")) { line.discard(id) })
@@ -207,7 +219,9 @@ final class GrabView: NSView, NSDraggingSource {
                          sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
         // Apps pick copy. Finder picks move, so a folder or the Desktop keeps
         // the file. Delete is what lets the Dock's Trash accept it.
-        context == .outsideApplication ? [.copy, .move, .delete] : []
+        guard context == .outsideApplication else { return [] }
+        if let url, ShotStorage.isManaged(url) { return .copy }
+        return [.copy, .move, .delete]
     }
 
     func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {

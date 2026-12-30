@@ -1,4 +1,4 @@
-"""Compile the real library sources and run a small, explicit set of local tests."""
+"""Run every local test suite against the native sources, excluding live production writes."""
 
 import os
 from pathlib import Path
@@ -10,7 +10,8 @@ import tempfile
 
 SUITES = ("HighlightLibraryTests", "QuoteArchiveTests", "QuoteSelectionTests",
           "ShortcutTests", "ResearchTopicTests", "LibraryItemTests",
-          "TopicSuggestionsTests", "TopicBriefTests", "ResearchReviewTests", "AppUpdateTests")
+          "TopicSuggestionsTests", "TopicBriefTests", "ResearchReviewTests", "AppUpdateTests",
+          "ShotStorageTests", "ShotDrawingTests", "ShotSyncTests", "OCRTests", "CaptureAuthorizationTests", "CaptureTests", "NotesTests", "NoteFormattingTests")
 TESTS = Path("Tests/CaptureTests")
 SOURCES = Path("Sources/Tendedero")
 SUPPORT = Path("scripts/qa/LibraryAssertions.swift")
@@ -48,12 +49,17 @@ def run(work):
     suites = list(SUITES)
     if (TESTS / "ResearchDeskTests.swift").is_file():
         suites.append("ResearchDeskTests")
+    all_suites = {p.stem for p in TESTS.glob("*Tests.swift")} - {"VaultLiveTests"}
+    if set(suites) != all_suites:
+        raise SystemExit(f"Check sandbox suite coverage: {set(suites) ^ all_suites}")
     calls = [call for suite in suites for call in prepare_suite(suite, work)]
     cases = "\n        ".join(calls)
     (work / "LibraryRunner.swift").write_text(f"""
+import Darwin
 @main
 struct LibraryRunner {{
     @MainActor static func main() async {{
+        setbuf(stdout, nil)
         {cases}
         finishRun(suites: {len(suites)}, expected: {len(calls)})
     }}
@@ -77,19 +83,27 @@ struct LibraryRunner {{
                "-module-name", "Tendedero", "-module-cache-path", work / "modules",
                "-o", executable, SUPPORT, *sorted(work.glob("*.swift")), *sources]
     print(f"Standalone Swift checks: {len(suites)} suites, {len(calls)} tests", flush=True)
-    subprocess.run(command, env=env, check=True)
+    # The compiler driver uses a short system temporary directory for its socket.
+    build_env = dict(env)
+    build_env.pop("TMPDIR", None)
+    subprocess.run(command, env=build_env, check=True)
     # Guard against an accidental production write even if a future fixture
     # forgets to inject a directory. Named NSPasteboards remain available.
     # NSString atomic writes use Darwin's own TemporaryItems even with TMPDIR set.
     system_temp = subprocess.check_output(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], text=True).strip()
     atomic = Path(system_temp).resolve() / "TemporaryItems"
+    volume = work
+    while not volume.is_mount():
+        volume = volume.parent
+    # Atomic writes also use the destination volume's TemporaryItems directory.
+    volume_atomic = volume / ".TemporaryItems" if volume != Path("/") else atomic
     policy = """(version 1)
         (allow default)
         (deny network-outbound)
         (deny file-write* (require-not (require-any
-            (subpath (param "FIXTURES")) (subpath (param "ATOMIC")))))"""
+            (subpath (param "FIXTURES")) (subpath (param "ATOMIC")) (subpath (param "VOLUME_ATOMIC")))))"""
     result = subprocess.run(["/usr/bin/sandbox-exec", "-D", f"FIXTURES={work}",
-                             "-D", f"ATOMIC={atomic}", "-p", policy, executable],
+                             "-D", f"ATOMIC={atomic}", "-D", f"VOLUME_ATOMIC={volume_atomic}", "-p", policy, executable],
                             cwd=work, env=env, timeout=120, stdout=subprocess.PIPE, text=True)
     print(result.stdout, end="")
     result.check_returncode()
@@ -100,7 +114,8 @@ struct LibraryRunner {{
 if __name__ == "__main__":
     os.umask(0o077)
     try:
-        with tempfile.TemporaryDirectory(prefix="zhuazhua-library-") as directory:
+        Path(".build").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=".build",prefix="zhuazhua-library-") as directory:
             run(Path(directory).resolve())
     except subprocess.CalledProcessError as exc:
         raise SystemExit(f"Library checks failed ({exc.returncode})") from None

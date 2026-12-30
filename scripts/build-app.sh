@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CONFIG="${1:-release}"
-APP="${APP_OUTPUT:-build/ZhuaZhua.app}"
+DEST="${APP_OUTPUT:-build/ZhuaZhua.app}"
 source ./VERSION
 REVISION="$(git rev-parse --short=12 HEAD)"
 
@@ -27,13 +27,19 @@ build_arch() {
 
 # A universal binary, so it runs on Apple silicon and on Intel Macs, from
 # macOS 14 Sonoma onwards.
-OUT="$(mktemp -d)"
+mkdir -p .build
+OUT="$(mktemp -d "$PWD/.build/zz-universal.XXXXXXXX")"
+trap 'rm -rf "$OUT"' EXIT
 build_arch arm64
 build_arch x86_64
 lipo -create "$OUT/Tendedero-arm64" "$OUT/Tendedero-x86_64" -output "$OUT/Tendedero"
 BIN="$OUT/Tendedero"
 
-rm -rf "$APP"
+if [[ "$DEST" != *.app || "$DEST" == /Applications/* || "$DEST" == "$HOME/Applications/"* || -L "$DEST" ]]; then
+  echo "Choose a build destination ending in .app, outside Applications" >&2
+  exit 2
+fi
+APP="$OUT/ZhuaZhua.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Tendedero"
 
@@ -41,7 +47,8 @@ cp LICENSE "$APP/Contents/Resources/LICENSE"
 cp scripts/zhuazhua_mcp.py "$APP/Contents/Resources/zhuazhua_mcp.py"
 
 # Icon
-WORK="$(mktemp -d)"
+WORK="$OUT/icon"
+mkdir "$WORK"
 swift scripts/make-capture-icon.swift "$WORK/icon.png"
 ICONSET="$WORK/Tendedero.iconset"
 mkdir -p "$ICONSET"
@@ -91,6 +98,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>NSSendTypes</key><array><string>public.utf8-plain-text</string><string>NSStringPboardType</string></array>
   </dict></array>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>你使用爪爪截图时，会截取选定的屏幕、区域或窗口。</string>
   <key>NSDesktopFolderUsageDescription</key>
   <string>ZhuaZhua watches the folder where macOS saves your screenshots so it can hang them on the line.</string>
   <key>NSDocumentsFolderUsageDescription</key>
@@ -117,4 +126,14 @@ else
   codesign --force --deep --sign - "$APP" >/dev/null
   echo "Signed ad hoc (no Developer ID found)"
 fi
-echo "Built $APP"
+codesign --verify --deep --strict "$APP"
+mkdir -p "$(dirname "$DEST")"
+if [[ -e "$DEST" ]]; then
+  [[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$DEST/Contents/Info.plist")" == com.qiuyiwu.capture ]] || exit 2
+  mv "$DEST" "$OUT/prior.app"
+fi
+if ! mv "$APP" "$DEST"; then
+  if [[ -e "$OUT/prior.app" ]]; then mv "$OUT/prior.app" "$DEST"; fi
+  exit 1
+fi
+echo "Built $DEST"

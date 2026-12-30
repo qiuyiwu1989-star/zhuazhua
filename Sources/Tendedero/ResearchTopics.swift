@@ -155,7 +155,9 @@ final class ResearchTopics: ObservableObject {
             next.lastScope = "all"
             next.lastSelection = nil
         }
-        return save(next)
+        guard save(next) else { return false }
+        if self === Self.shared { LibrarySync.shared.mark("topic:"+id) }
+        return true
     }
 
     @discardableResult func set(_ keys: [String], in topicID: String, included: Bool) -> Bool {
@@ -257,5 +259,33 @@ final class ResearchTopics: ObservableObject {
         } catch {
             return fail("研究主题保存失败，本机原文件已保留")
         }
+    }
+}
+extension ResearchTopics {
+    var syncReadable: Bool { readable }
+    func receive(_ key:String, _ value:String) throws {
+        var n = state
+        let parts = key.components(separatedBy:":")
+        let id = parts[1]
+        if parts[0] == "topic" {
+            if value.isEmpty {
+                if topics.contains(where:{$0.id == id}), !delete(id) { throw CocoaError(.fileWriteUnknown) }
+                return
+            }
+            let t = try decodeSync(ResearchTopic.self,value)
+            guard t.id == id else { throw CocoaError(.fileReadCorruptFile) }
+            n.topics.removeAll{$0.id == id}
+            n.topics.append(t)
+        } else if parts[0] == "star" {
+            let k = String(key.dropFirst(5))
+            if value.isEmpty { n.favorites.remove(k) } else { n.favorites.insert(k) }
+        } else {
+            let k = parts.dropFirst(2).joined(separator:":")
+            if value.isEmpty {
+                n.memberships[k]?.remove(id)
+                if n.memberships[k]?.isEmpty == true { n.memberships[k] = nil }
+            } else { n.memberships[k,default:[]].insert(id) }
+        }
+        guard n.valid, save(n) else { throw CocoaError(.fileWriteUnknown) }
     }
 }

@@ -20,3 +20,13 @@ scripts/make-icon.swift
 scripts/make-readme-art.swift
 scripts/make-dmg-background.swift
 scripts/make-dmg.sh
+source.tgz
+server.snapshot
+captures.base
+private/
+.local/
+.vault-device-token
+ShotStudio.noindex/
+notes.json
+sync-base.json
+*.bundle

@@ -2,7 +2,8 @@
 # Run the auth regression cases on Command Line Tools hosts without XCTest.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-WORK=$(mktemp -d)
+mkdir -p .build
+WORK=$(mktemp -d "$PWD/.build/zz-auth.XXXXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 cat > "$WORK/Support.swift" <<'SWIFT'
 import Foundation

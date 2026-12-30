@@ -49,7 +49,7 @@ enum CaptureScope: String, CaseIterable {
         } catch { notice("划线失败 · " + error.localizedDescription) }
     }
     @objc private func appChanged(_ event: Notification) { hideToast() }
-    private func hideToast() {
+    func hideToast() {
         dismiss?.cancel()
         dismiss = nil
         toast?.orderOut(nil)
@@ -380,7 +380,7 @@ struct QuoteDetail: View {
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                 }
-                Label("我的批注 · 自动保存在本机", systemImage: "pencil.line").font(.caption).foregroundStyle(.secondary)
+                Label("我的批注 · 自动保存", systemImage: "pencil.line").font(.caption).foregroundStyle(.secondary)
                 TextField("写下你自己的想法…", text: Binding(get: { library.record(id)?.note ?? "" }, set: { _ = library.annotate(id, note: $0) }), axis: .vertical)
                     .lineLimit(2...5).textFieldStyle(.roundedBorder).focused($focus)
                 if !library.error.isEmpty { Text(library.error).font(.caption).foregroundStyle(.orange) }

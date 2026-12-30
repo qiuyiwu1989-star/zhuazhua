@@ -222,6 +222,18 @@ struct DeskReader<Actions:View>: View {
             ScrollView {
                 VStack(alignment:.leading,spacing:14) {
                     if back == nil { title }
+                    HStack {
+                        if r.originalAvailable {
+                            Button("标注副本",systemImage:"pencil.tip") { ShotStudio.shared.edit(URL(fileURLWithPath:r.file)) }
+                            Button("贴图",systemImage:"pin") { ShotPins.shared.pin(URL(fileURLWithPath:r.file)) }
+                        } else {
+                            Button("原图缺失 · 找回原图…") { WebsiteCapture.shared.locate(r.id) }
+                        }
+                        Spacer()
+                        if let origin = r.shotOrigin {
+                            Text(origin.label).font(.caption).lineLimit(1).foregroundStyle(.secondary).help(origin.label)
+                        }
+                    }
                     Button { openImage(r) } label: {
                         DeskImage(path:r.file,pixels:1500)
                             .frame(maxWidth:.infinity).frame(height:max(120,back == nil ? geo.size.height * 0.56 : geo.size.height - (r.note.isEmpty ? 48 : 84)))
@@ -232,7 +244,7 @@ struct DeskReader<Actions:View>: View {
                         HStack {
                             Button("查看大图与备注",systemImage:"arrow.up.left.and.arrow.down.right") { openImage(r) }.buttonStyle(.link)
                             Spacer()
-                            Text(r.vaultSyncedAt == nil ? "本机图片" : "图片已入档").font(.caption).foregroundStyle(.secondary)
+                            Text(VaultSync.shared.syncState(for:r).label).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     if !r.note.isEmpty { Text(r.note).font(.system(size:15)).lineSpacing(4).textSelection(.enabled) }
@@ -258,10 +270,8 @@ struct DeskReader<Actions:View>: View {
         case .quote(let row): copied = copyText(row.text)
         case .note(let row): copied = copyText(row.markdown)
         case .picture(let row):
-            if let image = NSImage(contentsOfFile:row.file) {
-                NSPasteboard.general.clearContents()
-                copied = NSPasteboard.general.writeObjects([image])
-            }
+            if let image = try? ShotRaster.image(ShotRaster.load(URL(fileURLWithPath:row.file))),
+               let data = try? ShotRaster.png(image) { copied = ShotClipboard.put(data) }
         }
         if !copied { HighlightUI.shared.notice("没有复制成功，请检查本机原件") }
         DispatchQueue.main.asyncAfter(deadline:.now()+1.6) { copied = false }

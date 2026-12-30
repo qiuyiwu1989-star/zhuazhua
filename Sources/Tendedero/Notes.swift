@@ -25,7 +25,7 @@ final class Notes: ObservableObject {
     static let shared = Notes()
     @Published var records: [TextNote] = []
     @Published var selected: String?
-    @Published var message = "草稿自动保存在本机；保存并同步后进入知行档案"
+    @Published var message = "开启自动同步后，非空笔记会同步至知行档案"
     @Published var busy = false
     @Published var search = ""
     @Published var showingTrash = false
@@ -92,7 +92,7 @@ final class Notes: ObservableObject {
         records[i].deletedAt = trashed ? Date() : nil
         records[i].wantsSync = false
         pending.remove(id)
-        if persist() { selected = nil; message = trashed ? "已移入本机回收站，可恢复；云端已有副本保留" : "笔记已恢复" }
+        if persist() { if !trashed && self === Self.shared { LibrarySync.shared.mark("trash:"+id) }; selected = nil; message = trashed ? "已移入回收站，可恢复" : "笔记已恢复" }
     }
     static func clipboardSource(_ board: NSPasteboard) -> String {
         // Only trust explicit clipboard metadata, never the current foreground tab.
@@ -122,7 +122,7 @@ final class Notes: ObservableObject {
     }
     func edit(_ value: TextNote) {
         guard let i = records.firstIndex(where: { $0.id == value.id }) else { return }
-        var n = value; n.modifiedAt = Date(); n.syncedAt = nil; n.error = nil; n.wantsSync = false
+        var n = value; n.version = records[i].version; n.modifiedAt = Date(); n.syncedAt = nil; n.error = nil; n.wantsSync = false
         if value.title != records[i].title { n.automaticTitle = value.title.isEmpty }
         if n.automaticTitle == true || n.title.isEmpty {
             n.title = Self.suggestTitle(n.markdown); n.automaticTitle = true
@@ -152,14 +152,19 @@ final class Notes: ObservableObject {
         }
     }
     func addImage(id: String) {
-        guard let image = NSImage(pasteboard: .general), let tiff = image.tiffRepresentation,
-              let bmp = NSBitmapImageRep(data: tiff), let data = bmp.representation(using: .png, properties: [:]), data.count <= 64 * 1024 * 1024 else { message = "请先复制一张图片"; return }
+        let board = NSPasteboard.general
+        if board.types?.contains(ShotClipboard.transient) == true && board.types?.contains(ShotClipboard.marker) == true {
+            message = "临时截图不可直接加入同步笔记"; return
+        }
+        let file = (board.readObjects(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) as? [URL])?.first
+        if let file, ShotStorage.standard.owns(file) { message = "私密截图不可直接加入同步笔记"; return }
+        let bytes = file.flatMap { try? ShotRaster.load($0) } ?? ShotRaster.clipboardBytes(board)
+        guard let data = bytes, (try? ShotRaster.image(data)) != nil else { message = "请先复制一张可读取的图片"; return }
         attachImageData(data, id: id)
     }
     func attachImageData(_ data: Data, id: String) {
-        guard data.count <= 64 * 1024 * 1024, let image = NSImage(data: data),
-              let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff),
-              let png = bitmap.representation(using: .png, properties: [:]), png.count <= 64 * 1024 * 1024 else { message = "请选择 64 MB 以内的图片"; return }
+        guard let image = try? ShotRaster.image(data),
+              let png = try? ShotRaster.png(image) else { message = "请选择 64 MB 以内的图片"; return }
         do {
             guard var note = records.first(where: { $0.id == id }) else { return }
             let digest = SHA256.hash(data: png).map { String(format: "%02x", $0) }.joined()
@@ -182,6 +187,7 @@ final class Notes: ObservableObject {
                     let url = (item as? URL) ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
                     Task { @MainActor in
                         guard let url, url.isFileURL else { self.message = "无法读取拖入的图片"; return }
+                        guard !ShotStorage.standard.owns(url) else { self.message = "私密截图不可直接加入同步笔记"; return }
                         let scope = url.startAccessingSecurityScopedResource(); defer { if scope { url.stopAccessingSecurityScopedResource() } }
                         guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 64 * 1024 * 1024,
                               let data = try? Data(contentsOf: url) else { self.message = "无法读取图片，或图片超过 64 MB"; return }

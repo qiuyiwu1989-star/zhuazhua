@@ -76,6 +76,7 @@ struct LineView: View {
                     }
                     .disabled(line.scroll >= CGFloat(max(0, line.items.count - line.visibleCount)) * Layout.spacing)
                     Button { CaptureDrawer.shared.show() } label: { Label("资料库", systemImage: "books.vertical") }
+                    ShotMenuButton()
                     }.frame(width: 200)
                     Rectangle().fill(Color.white.opacity(0.18)).frame(width: 1, height: 24)
                     HStack(spacing: 7) {

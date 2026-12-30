@@ -82,15 +82,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         Notes.shared.retryPending()
         HighlightUI.shared.start()
-        CaptureImport.shared.onImported = { [weak self] url in self?.hangCapture(url) }
+        CaptureSettings.shared.restoreSession()
+        LibrarySync.shared.start()
+        CaptureImport.shared.onImported = { [weak self] url in self?.hangCapture(url,archived:true) }
         registerShortcut()
 
-        for item in line.items { WebsiteCapture.shared.stage(item.url, allowAutomatic: false) }
+        // Restoring the visible cards must not import managed files a second
+        // time, nor treat an edited file or a thumbnail as a brand new capture.
+        let existing = Set(WebsiteCapture.shared.records.flatMap { [$0.file,$0.source] })
+        for item in line.items where !item.isRecording && !existing.contains(item.url.path)
+            && !ShotStorage.isManaged(item.url) && !ShotStorage.isLocalClipboardFile(item.url) {
+            if ScreenshotWatcher.completeImage(item.url) { WebsiteCapture.shared.stage(item.url,allowAutomatic:false) }
+        }
         if !UserDefaults.standard.bool(forKey: "originalSpacingRestored") {
             for record in WebsiteCapture.shared.records.prefix(line.visibleCount).reversed() {
                 let url = URL(fileURLWithPath: record.file)
                 if !line.items.contains(where: { $0.url.path == record.source || $0.url.path == record.file }) {
-                    _ = line.hang(url, quietly: true)
+                    _ = line.hang(url, quietly: true, archived:true)
                 }
             }
             UserDefaults.standard.set(true, forKey: "originalSpacingRestored")
@@ -98,7 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !UserDefaults.standard.bool(forKey: "scrollHistoryEnabled") {
             for record in WebsiteCapture.shared.records.prefix(100).reversed() {
                 if !line.items.contains(where: { $0.url.path == record.source || $0.url.path == record.file }) {
-                    _ = line.hang(URL(fileURLWithPath: record.file), quietly: true)
+                    _ = line.hang(URL(fileURLWithPath: record.file), quietly: true, archived:true)
                 }
             }
             line.orderByCollectionDate()
@@ -123,7 +131,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setUpStatusItem()
         watchMenuBarClicks()
 
-        Markup.shared.onSaved = { [weak self] url in self?.line.reloadThumbnail(for: url) }
         Trim.shared.onSaved = { [weak self] url in self?.line.reloadThumbnail(for: url) }
         panel.onScroll = { [weak self] event in
             // Sideways on a trackpad, or the wheel of a mouse.
@@ -184,6 +191,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         log.notice("Open requested: present=\(self.isPresent), revealed=\(self.isRevealed), visible=\(self.panel.isVisible)")
     }
 
+    func applicationShouldTerminate(_ sender:NSApplication) -> NSApplication.TerminateReply {
+        ShotStudio.shared.mayQuit() ? .terminateNow : .terminateCancel
+    }
     func applicationWillTerminate(_ notification: Notification) {
         if Inbox.isEnabled { Inbox.restore() }
     }
@@ -309,7 +319,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// A new screenshot lifts off from where it was taken and flies to its
     /// place on the line. Without a known capture area it simply drops in.
-    private func hangCapture(_ url: URL) {
+    private func hangCapture(_ url: URL, archived:Bool = false) {
+        guard !ShotStorage.standard.owns(url) else { return }
         let from = captureRect(of: url)
         let screen = from.flatMap { from in
             NSScreen.screens.first { NSMouseInRect(CGPoint(x: from.midX, y: from.midY), $0.frame, false) }
@@ -318,7 +329,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // was taken on. On a full line the oldest photo then falls in view as
         // the new one flies in.
         comeDown(on: screen)
-        guard let id = line.hang(url, flying: from != nil) else {
+        guard let id = line.hang(url, flying: from != nil, archived:archived) else {
             // Nothing hung after all, so an empty line goes away again.
             itemsChanged()
             return
@@ -507,6 +518,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static let retractDelay: TimeInterval = 0.5
 
     private func tick() {
+        guard !ShotStudio.shared.capturing else { return }
         let mouse = NSEvent.mouseLocation
         let now = Date()
 
@@ -587,15 +599,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func registerShortcut() {
         CaptureShortcuts.shared.configure { [weak self] in self?.toggle() }
-        CaptureShortcuts.shared.prepareCapture = { [weak self] in
+        ShotStudio.shared.prepare = { [weak self] in
             CaptureDrawer.shared.hide()
             self?.setRevealed(false)
+            self?.panel.orderOut(nil)
             CaptureSettings.shared.hideForCapture()
         }
-        NotificationCenter.default.addObserver(forName: .captureShortcutCompleted, object: nil, queue: .main) { [weak self] notification in
-            guard let url = notification.object as? URL else { return }
-            MainActor.assumeIsolated { self?.hangCapture(url) }
-        }
+        ShotStudio.shared.onArchived = { [weak self] url in self?.hangCapture(url,archived:true) }
     }
 
     private func setKeep(_ n: Int?) {
@@ -666,6 +676,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         editItem.submenu = edit
         main.addItem(editItem)
+        main.addItem(ShotMenu.item())
+        CaptureShortcuts.shared.onRegistered = { [weak main] in
+            guard let main, let previous = main.items.first(where:{ $0.title == "截图与贴图" }) else { return }
+            let index = main.index(of:previous)
+            main.removeItem(previous)
+            main.insertItem(ShotMenu.item(),at:index)
+        }
         NSApp.mainMenu = main
     }
 
@@ -698,7 +715,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             toggleItem.keyEquivalentModifierMask = shortcut.modifiers
         }
         menu.addItem(toggleItem)
-        menu.addItem(ClosureMenuItem("区域截图…") { CaptureShortcuts.shared.takeScreenshot() })
+        menu.addItem(ShotMenu.item())
 
         let more = NSMenu(title:"更多")
         more.autoenablesItems = false
