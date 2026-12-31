@@ -138,7 +138,11 @@ struct DeskReader<Actions:View>: View {
                     switch item {
                     case .picture(let row):
                         Button("查看大图与备注") { openImage(row) }
-                        Button("在访达显示") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:row.file)]) }
+                        if row.originalAvailable {
+                            Button("在访达显示") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:row.file)]) }
+                        } else {
+                            Button("找回原图…") { WebsiteCapture.shared.locate(row.id) }
+                        }
                         if let ocr = row.ocrText, !ocr.isEmpty { Button("复制识别文字") { _ = copyText(ocr) } }
                     case .quote(let row):
                         if row.canMatch && row.context == nil { Button("重新匹配对话") { quotes.match(row.id) } }
@@ -221,26 +225,37 @@ struct DeskReader<Actions:View>: View {
         GeometryReader { geo in
             ScrollView {
                 VStack(alignment:.leading,spacing:14) {
-                    if back == nil { title }
+                    let available = r.originalAvailable
+                    if back == nil || !available { title }
+                    if !available {
+                        Label(VaultSync.shared.description(for:r),systemImage:"questionmark.folder")
+                            .foregroundStyle(DeskStyle.ink)
+                        Text(r.vaultSyncedAt == nil ? "本机没有这张图的同步回执。可以选择原文件，或从备份中查找相同内容。" :
+                                "这张图有同步回执。请先检查个人库同步，也可以从本机或备份找回原图。")
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                    }
                     HStack {
-                        if r.originalAvailable {
+                        if available {
                             Button("标注副本",systemImage:"pencil.tip") { ShotStudio.shared.edit(URL(fileURLWithPath:r.file)) }
                             Button("贴图",systemImage:"pin") { ShotPins.shared.pin(URL(fileURLWithPath:r.file)) }
                         } else {
-                            Button("原图缺失 · 找回原图…") { WebsiteCapture.shared.locate(r.id) }
+                            Button("选择原文件…") { WebsiteCapture.shared.locate(r.id) }
+                            Button("同步与备份…") { CaptureSettings.shared.showSync() }
                         }
                         Spacer()
                         if let origin = r.shotOrigin {
                             Text(origin.label).font(.caption).lineLimit(1).foregroundStyle(.secondary).help(origin.label)
                         }
                     }
-                    Button { openImage(r) } label: {
-                        DeskImage(path:r.file,pixels:1500,digest:r.id)
-                            .frame(maxWidth:.infinity).frame(height:max(120,back == nil ? geo.size.height * 0.56 : geo.size.height - (r.note.isEmpty ? 48 : 84)))
-                            .background(DeskStyle.muted,in:RoundedRectangle(cornerRadius:10))
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain).help("查看大图与备注").accessibilityLabel("查看大图与备注")
-                    if back == nil {
+                    if available {
+                        Button { openImage(r) } label: {
+                            DeskImage(path:r.file,pixels:1500,digest:r.id)
+                                .frame(maxWidth:.infinity).frame(height:max(120,back == nil ? geo.size.height * 0.56 : geo.size.height - (r.note.isEmpty ? 48 : 84)))
+                                .background(DeskStyle.muted,in:RoundedRectangle(cornerRadius:10))
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain).help("查看大图与备注").accessibilityLabel("查看大图与备注")
+                    }
+                    if back == nil && available {
                         HStack {
                             Button("查看大图与备注",systemImage:"arrow.up.left.and.arrow.down.right") { openImage(r) }.buttonStyle(.link)
                             Spacer()

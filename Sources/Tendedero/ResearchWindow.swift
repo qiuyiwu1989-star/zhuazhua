@@ -164,6 +164,7 @@ struct DeskImage: View {
     let path:String
     var pixels = 150
     var digest:String? = nil
+    var missingTitle:String? = nil
     @State private var bitmap:NSImage?
     @State private var loadedKey:String?
     @State private var unavailable = false
@@ -183,8 +184,18 @@ struct DeskImage: View {
         Group {
             if !blocked, let bitmap, loadedKey == identity { Image(nsImage:bitmap).resizable().scaledToFit() }
             else if blocked || (unavailable && loadedKey == identity) {
-                Image(systemName:"questionmark.folder").foregroundStyle(.secondary)
-                    .frame(maxWidth:.infinity,maxHeight:.infinity).accessibilityLabel("原图不可用")
+                if let missingTitle {
+                    VStack(spacing:5) {
+                        Label("原图不可用",systemImage:"questionmark.folder")
+                            .font(.system(size:13,weight:.medium)).foregroundStyle(DeskStyle.ink)
+                        Text(missingTitle).lineLimit(1).truncationMode(.middle).font(.caption)
+                        Text("查看记录与找回方式 ›").font(.caption)
+                    }.foregroundStyle(.secondary).padding(.horizontal,10)
+                        .frame(maxWidth:.infinity,maxHeight:.infinity)
+                } else {
+                    Image(systemName:"questionmark.folder").foregroundStyle(.secondary)
+                        .frame(maxWidth:.infinity,maxHeight:.infinity).accessibilityLabel("原图不可用")
+                }
             } else { Image(systemName:"photo").foregroundStyle(.secondary).frame(maxWidth:.infinity,maxHeight:.infinity) }
         }
         .task(id:identity) {

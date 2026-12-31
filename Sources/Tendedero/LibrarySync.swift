@@ -402,19 +402,14 @@ enum Merge {
                 }
             }
         }
-        if let a = attachment, !fm.fileExists(atPath:a.path) {
-            let folder = a.deletingLastPathComponent()
-            guard folder.standardizedFileURL.path == dir.appendingPathComponent("note-attachments").standardizedFileURL.path else {
-                throw CocoaError(.fileWriteNoPermission)
-            }
-            let bytes = try await Task.detached(priority:.utility) {
-                let data = try ShotRaster.load(url)
-                guard ShotRaster.digest(data) == p.digest else { throw CocoaError(.fileReadCorruptFile) }
-                return data
+        if let a = attachment {
+            let restored = try await Task.detached(priority:.utility) {
+                try OriginalAudit.ensureAttachment(a,digest:p.digest,directory:dir) {
+                    guard OriginalLocation.regularFile(url) else { throw CocoaError(.fileReadCorruptFile) }
+                    return try ShotRaster.load(url)
+                }
             }.value
-            try ShotStorage(root:folder).prepare(folder)
-            try ShotStorage.create(bytes,at:a)
-            model.objectWillChange.send()
+            if restored { model.objectWillChange.send() }
         }
         guard prior == model.records.first(where:{ $0.id == p.digest }), !busy() else { return 0 }
         if let prior {

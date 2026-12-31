@@ -263,13 +263,7 @@ final class Notes: ObservableObject {
             let digest = ShotRaster.digest(bytes)
             note.markdown += "\n\n![图片](/api/zhuazhua/image/\(digest))\n"
             if let error = Self.validationError(note) { message = error; return }
-            try ShotStorage(root:attachmentDirectory).prepare(attachmentDirectory)
-            let local = attachmentDirectory.appendingPathComponent(digest + ".png")
-            if FileManager.default.fileExists(atPath:local.path) {
-                guard OriginalLocation.regularFile(local), try ShotRaster.load(local) == bytes else {
-                    throw CocoaError(.fileReadCorruptFile)
-                }
-            } else { try ShotStorage.create(bytes,at:local) }
+            try OriginalAudit.ensureAttachment(attachmentURL(digest),digest:digest,directory:ledger.url.deletingLastPathComponent()) { bytes }
             edit(note)
         } catch { message = "图片保存失败，文字草稿保留" }
     }
@@ -389,9 +383,17 @@ final class Notes: ObservableObject {
                 guard allowed(), records.first(where:{ $0.id == id })?.modifiedAt == note.modifiedAt else { return }
                 let record = attachmentSource?(digest)
                 if record?.vaultSyncedAt != nil { continue }
-                let local = attachmentDirectory.appendingPathComponent(digest + ".png")
-                let file = FileManager.default.fileExists(atPath: local.path) ? local : record.map { URL(fileURLWithPath: $0.file) }
-                guard let file else { throw CaptureFailure(message: "本地附件缺失，请重新插入图片") }
+                let file = attachmentURL(digest)
+                let directory = ledger.url.deletingLastPathComponent()
+                do {
+                    _ = try await Task.detached(priority:.utility) {
+                        try OriginalAudit.ensureAttachment(file,digest:digest,directory:directory) {
+                            guard let record, record.id == digest, record.belongs(to:directory) else { throw CocoaError(.fileNoSuchFile) }
+                            return try record.verifiedImage()
+                        }
+                    }.value
+                } catch { throw CaptureFailure(message:"本地附件缺失或无法校验，请重新插入原图") }
+                guard allowed(), records.first(where:{ $0.id == id })?.modifiedAt == note.modifiedAt else { return }
                 let request = try await authorized(URL(string:"https://qiuyiwu.com/api/zhuazhua/captures")!)
                 try await VaultSync.syncAttachment(digest,file:file,request:request,transport:session,connection:connection) {
                     allowed() && self.records.first(where:{ $0.id == id })?.modifiedAt == note.modifiedAt

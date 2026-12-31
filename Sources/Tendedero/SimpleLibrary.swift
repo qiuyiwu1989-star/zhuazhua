@@ -51,6 +51,9 @@ struct SimpleLibrary: View {
     @AppStorage(HighlightUI.bubbleKey) private var bubble = true
     @State private var section = "all"
     @State private var query = ""
+    @State private var searchScope = "all"
+    @State private var browsingAnchor:String?
+    @State private var matchAnchor:String?
     @State private var expanded = false
     @State private var opened: String?
     @State private var picture: CaptureRecord?
@@ -63,11 +66,15 @@ struct SimpleLibrary: View {
         if section == "images" { return "全部图片" }
         if section == "notes" { return "图文笔记" }
         if section == "starred" { return "已星标" }
+        if section == "all", expanded { return "全部收藏" }
         return topics.topics.first(where:{ $0.id == section })?.name ?? "最近收藏"
     }
     private var term: String { query.trimmingCharacters(in:.whitespacesAndNewlines) }
     private func reset(_ target: String) {
         section = target
+        searchScope = "all"
+        browsingAnchor = nil
+        matchAnchor = nil
         opened = nil
         expanded = false
         searching = false
@@ -98,17 +105,18 @@ struct SimpleLibrary: View {
 
     var body: some View {
         let items = quotes.items.map(LibraryItem.quote) + pictures.records.map(LibraryItem.picture) + notes.records.map(LibraryItem.note)
-        let kind:CaptureScope = ["quotes":CaptureScope.highlights,"images":.images,"notes":.notes][section] ?? .all
-        let state = DeskResults(items:items,topics:topics.topics,membership:topics.memberships,
-                                favorites:topics.favorites,scope:kind != .all ? "all" : section,
-                                filter:term.isEmpty ? kind : .all,
-                                search:term,selection:nil,pickedIDs:[])
+        let state = HomeResults(items:items,topics:topics.topics,membership:topics.memberships,
+                                favorites:topics.favorites,section:section,search:term,searchScope:searchScope)
         let item = opened.flatMap { key in state.catalog.first { $0.id == key } }
         ZStack {
             VStack(spacing:0) {
-                header(first:state.visible.first,count:state.visible.count)
-                browse(SimplePage(state.visible,query:term,expanded:expanded))
-                    .id(section + "|" + term)
+                header(first:state.rows.first,count:state.rows.count)
+                HomeSections(results:state) { target in
+                    if term.isEmpty { switchTo(target); expanded = true }
+                    else { matchAnchor = nil; searchScope = target }
+                }
+                browse(SimplePage(state.rows,query:term,expanded:expanded),results:state)
+                    .id(term.isEmpty ? "browse|" + section : "search|" + searchScope + "|" + term)
                 footer
             }.opacity(item == nil ? 1 : 0).disabled(item != nil).allowsHitTesting(item == nil).accessibilityHidden(item != nil)
             if let item {
@@ -117,6 +125,17 @@ struct SimpleLibrary: View {
         }
         .background(DeskStyle.paper)
         .onAppear { restore() }
+        .onChange(of:term) { previous,current in
+            if previous.isEmpty || current.isEmpty { searchScope = "all" }
+            matchAnchor = nil
+        }
+        .onChange(of:topics.topics.map(\.id)) { _,ids in
+            if !HomeResults.sections.contains(section) && !ids.contains(section) {
+                section = "all"
+                browsingAnchor = nil
+                expanded = false
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in
             direct = QuoteSelection.trusted
         }
@@ -139,7 +158,7 @@ struct SimpleLibrary: View {
             else { ResearchWindow.shared.hide() }
         }
         .sheet(item:$picture) { row in
-            CaptureDetail(recordID:row.id,ids:state.visible.compactMap {
+            CaptureDetail(recordID:row.id,ids:state.rows.compactMap {
                 if case .picture(let r) = $0 { return r.id }; return nil
             }) { picture = nil }
         }
@@ -184,6 +203,7 @@ struct SimpleLibrary: View {
                 .overlay(RoundedRectangle(cornerRadius:9).stroke(searching ? DeskStyle.ink : .clear))
             ShotMenuButton(compact:true)
             Menu {
+                Button("新建笔记…",systemImage:"square.and.pencil") { notes.create() }
                 Button("整理资料…") { ResearchWindow.shared.organize() }
                 Button("新建主题…") { task = TopicTask() }
                 Button("图片墙…") { CaptureWaterfall.shared.show() }
@@ -194,16 +214,46 @@ struct SimpleLibrary: View {
             } label: {
                 Image(systemName:"ellipsis.circle").font(.system(size:18)).frame(width:26,height:30)
             }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("更多")
-        }.padding(.horizontal,23).padding(.vertical,18)
+        }.padding(.horizontal,23).padding(.top,13).padding(.bottom,9)
     }
 
-    private func browse(_ page: SimplePage) -> some View {
+    private func empty(_ results:HomeResults) -> some View {
+        let hasMatches = results.counts["all",default:0] > 0
+        let unreadable = !pictures.syncReadable || !notes.syncReadable || !topics.syncReadable
+        let clue = !term.isEmpty ? (hasMatches ? "这个分类没有匹配项" : "没有找到相关收藏")
+            : (unreadable ? "部分资料暂时无法读取" : results.emptyTitle)
+        return VStack(spacing:12) {
+            Text(clue).font(.system(size:15,weight:.medium))
+            if !term.isEmpty {
+                if hasMatches {
+                    Button("显示全部 \(results.counts["all",default:0]) 条结果") { searchScope = "all" }.buttonStyle(DeskButton())
+                } else { Button("清除搜索") { query = "" }.buttonStyle(DeskButton()) }
+            } else {
+                HStack(spacing:8) {
+                    if section != "all", hasMatches {
+                        Button("查看全部收藏") { switchTo("all"); expanded = true }.buttonStyle(DeskButton())
+                    }
+                    if section == "notes", notes.syncReadable {
+                        Button("新建笔记") { notes.create() }.buttonStyle(DeskButton())
+                    }
+                    if section == "notes", notes.records.contains(where:{ $0.deletedAt != nil }) {
+                        Button("查看回收站") { notes.showingTrash = true; notes.search = ""; notes.show() }
+                            .buttonStyle(DeskButton())
+                    }
+                    if !hasMatches || section == "images" || unreadable {
+                        Button("检查同步与备份") { CaptureSettings.shared.showSync() }.buttonStyle(DeskButton())
+                    }
+                }
+            }
+        }.frame(maxWidth:.infinity,maxHeight:.infinity)
+    }
+
+    private func browse(_ page: SimplePage,results:HomeResults) -> some View {
         GeometryReader { geo in
-            let available = geo.size.height - (page.hasMore || expanded && term.isEmpty && page.total > 4 ? 43 : 0)
+            let available = geo.size.height - (page.hasMore || expanded && term.isEmpty && page.total > 4 ? 32 : 0)
             VStack(spacing:0) {
                 if page.rows.isEmpty {
-                    Text(!term.isEmpty ? "没有找到相关收藏" : section == "quotes" ? "还没有划线" : "这里还没有收藏")
-                        .foregroundStyle(.secondary).frame(maxWidth:.infinity,maxHeight:.infinity)
+                    empty(results)
                 } else {
                     ScrollViewReader { proxy in
                         ScrollView {
@@ -212,7 +262,7 @@ struct SimpleLibrary: View {
                                 ForEach(page.rows) { row in
                                     Button { read(row) } label: {
                                         SimpleRow(item:row,query:term,gallery:page.gallery,
-                                                  height:page.gallery ? max(90,min(240,(available-14)/2)) : max(53,min(88,(available-14)/4)))
+                                                  height:page.gallery ? max(88,min(240,(available-14)/2)) : max(48,min(88,(available-14)/4)))
                                     }.buttonStyle(.plain)
                                         .contextMenu {
                                             if case .picture(let photo) = row {
@@ -220,16 +270,17 @@ struct SimpleLibrary: View {
                                             }
                                         }
                                 }
-                            }.padding(.horizontal,22)
+                            }.scrollTargetLayout().padding(.horizontal,22)
                         }
+                        .scrollPosition(id:term.isEmpty ? $browsingAnchor : $matchAnchor,anchor:.top)
                         .onChange(of:opened) { previous,current in
                             guard current == nil, let previous, expanded || !term.isEmpty else { return }
                             DispatchQueue.main.async { proxy.scrollTo(previous,anchor:.center) }
                         }
                     }
                     if term.isEmpty && page.total > 4 && (page.hasMore || expanded) {
-                        Button(expanded ? "只看最近 4 条" : "查看全部 \(page.total) 条") { expanded.toggle() }
-                            .buttonStyle(.plain).foregroundStyle(DeskStyle.ink).frame(height:43)
+                        Button(expanded ? "只看最近 4 条" : "查看全部 \(page.total) 条") { browsingAnchor = nil; expanded.toggle() }
+                            .buttonStyle(.plain).foregroundStyle(DeskStyle.ink).frame(height:32)
                     }
                 }
             }.frame(width:geo.size.width,height:geo.size.height)
@@ -239,9 +290,11 @@ struct SimpleLibrary: View {
     private var footer: some View {
         VStack(spacing:0) {
             Divider()
-            HStack {
+            HStack(spacing:12) {
+                HomeSyncButton(pictures:pictures,notes:notes,vault:.shared,topicsReadable:topics.syncReadable)
+                Spacer(minLength:0)
                 if !direct || !bubble {
-                    Button("开启直接划线…") {
+                    Button("开启划线…") {
                         bubble = true
                         QuoteSelection.shared.configureBubble(true)
                         direct = QuoteSelection.trusted
@@ -249,15 +302,7 @@ struct SimpleLibrary: View {
                     }.buttonStyle(.plain).foregroundStyle(DeskStyle.ink)
                         .help("在系统设置的辅助功能里允许爪爪读取选中文字")
                 } else {
-                    Button(section == "quotes" ? "最近收藏" : "我的划线") {
-                        switchTo(section == "quotes" ? "all" : "quotes")
-                    }.buttonStyle(.plain).foregroundStyle(DeskStyle.ink)
-                }
-                Spacer()
-                if !direct || !bubble {
-                    Button(section == "quotes" ? "最近收藏" : "我的划线") {
-                        switchTo(section == "quotes" ? "all" : "quotes")
-                    }.buttonStyle(DeskButton())
+                    Button("新建笔记") { notes.create() }.buttonStyle(.plain)
                 }
                 Button("收藏复制的文字") {
                     let before = quotes.items.first?.id
@@ -265,7 +310,7 @@ struct SimpleLibrary: View {
                     if quotes.items.first?.id != before { reset("all") }
                 }.buttonStyle(DeskButton(prominent:true))
 
-            }.padding(.horizontal,23).padding(.vertical,15)
+            }.padding(.horizontal,23).padding(.vertical,10)
         }
     }
 
@@ -293,16 +338,22 @@ private struct SimpleRow: View {
     let height: CGFloat
     @State private var hovered = false
 
+    private func galleryCard(_ photo:CaptureRecord,shape:RoundedRectangle,date:String) -> some View {
+        let label = photo.originalAvailable ? "图片" : "原图不可用，查看记录与找回方式"
+        let dateLabel = item.title + " · " + date
+        return DeskImage(path:photo.file,pixels:640,digest:photo.id,missingTitle:item.title)
+            .frame(maxWidth:.infinity).frame(height:height)
+            .background(DeskStyle.muted).clipShape(shape)
+            .overlay(shape.strokeBorder(hovered ? DeskStyle.ink : Color.primary.opacity(0.07)))
+            .help(dateLabel).accessibilityLabel(label + "，" + dateLabel)
+    }
+
     var body: some View {
         let shape = RoundedRectangle(cornerRadius:10,style:.continuous)
         let date = item.date.formatted(date:.abbreviated,time:.shortened)
         Group {
             if gallery, case .picture(let photo) = item {
-                DeskImage(path:photo.file,pixels:640,digest:photo.id)
-                    .frame(maxWidth:.infinity).frame(height:height)
-                    .background(DeskStyle.muted).clipShape(shape)
-                    .overlay(shape.strokeBorder(hovered ? DeskStyle.ink : Color.primary.opacity(0.07)))
-                    .help(date).accessibilityLabel("图片，" + date)
+                galleryCard(photo,shape:shape,date:date)
             } else {
                 HStack(spacing:15) {
                     if case .picture(let photo) = item {
@@ -337,7 +388,7 @@ struct LibraryPictureMenu:View {
         let url = URL(fileURLWithPath:record.file)
         let state = vault.syncState(for:record)
         if state == .missing {
-            Button("原图缺失 · 找回原图…") { WebsiteCapture.shared.locate(record.id) }
+            Button("找回原图…") { WebsiteCapture.shared.locate(record.id) }
         } else {
             Button("标注副本…",systemImage:"pencil.tip") { ShotStudio.shared.edit(url) }
             Button("贴到桌面",systemImage:"pin") { ShotPins.shared.pin(url) }

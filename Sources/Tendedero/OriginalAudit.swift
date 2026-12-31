@@ -14,10 +14,10 @@ enum OriginalAudit {
         let modifiedNS:Int
         let changedNS:Int
 
-        init?(_ path:String) {
+        init?(_ path:String,allowEmpty:Bool = false) {
             var info = stat()
             guard lstat(path,&info) == 0, info.st_mode & S_IFMT == S_IFREG,
-                  info.st_size > 0, info.st_size <= ShotRaster.limit else { return nil }
+                  (allowEmpty || info.st_size > 0), info.st_size <= ShotRaster.limit else { return nil }
             device = info.st_dev
             node = info.st_ino
             size = info.st_size
@@ -62,20 +62,67 @@ enum OriginalAudit {
     }
     static func inspect(_ row:CaptureRecord, directory:URL, force:Bool = false) -> Status {
         guard row.belongs(to:directory) else { return .unreadable }
-        if !force, let status = cached(row) { return status }
-        guard let stamp = Stamp(row.file) else {
+        return inspect(path:row.file,digest:row.id,force:force)
+    }
+    private static func inspect(path:String,digest:String,force:Bool) -> Status {
+        if !force, let status = cached(path:path,digest:digest) { return status }
+        guard let stamp = Stamp(path) else {
             var item = stat()
-            return lstat(row.file,&item) != 0 && errno == ENOENT ? .missing : .unreadable
+            return lstat(path,&item) != 0 && errno == ENOENT ? .missing : .unreadable
         }
-        let url = URL(fileURLWithPath:row.file)
+        let url = URL(fileURLWithPath:path)
         let status:Status = autoreleasepool {
             guard let bytes = try? ShotRaster.load(url) else { return .unreadable }
-            guard ShotRaster.digest(bytes) == row.id else { return .changed }
+            guard ShotRaster.digest(bytes) == digest else { return .changed }
             return (try? ShotRaster.image(bytes)) != nil ? .verified : .unreadable
         }
-        guard stamp == Stamp(row.file) else { return .unreadable }
-        lock.withLock { entries[row.file] = Entry(stamp:stamp,status:status,digest:row.id) }
+        guard stamp == Stamp(path) else { return .unreadable }
+        lock.withLock { entries[path] = Entry(stamp:stamp,status:status,digest:digest) }
         return status
+    }
+
+    /// An attachment is a redundant copy only for the exact same digest. The
+    /// filename alone cannot tell us that a copy survived a restore intact.
+    static func attachment(_ url:URL,digest:String,directory:URL) -> Status {
+        let folder = directory.appendingPathComponent("note-attachments")
+        var info = stat()
+        guard Merge.valid(digest), url.standardizedFileURL.path == folder.appendingPathComponent(digest + ".png").standardizedFileURL.path,
+              lstat(folder.path,&info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+              !ShotStorage.standard.owns(url) else { return .unreadable }
+        guard lstat(url.path,&info) == 0 else { return errno == ENOENT ? .missing : .unreadable }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else { return .unreadable }
+        if info.st_size == 0 { return .changed }
+        return inspect(path:url.path,digest:digest,force:false)
+    }
+
+    /// Keep any damaged copy in the same private library. A swap leaves both
+    /// versions recoverable even if the app quits during repair.
+    @discardableResult static func ensureAttachment(_ url:URL,digest:String,directory:URL,
+                                                   source:() throws -> Data) throws -> Bool {
+        let folder = directory.appendingPathComponent("note-attachments")
+        guard Merge.valid(digest), url.standardizedFileURL.path == folder.appendingPathComponent(digest + ".png").standardizedFileURL.path,
+              !ShotStorage.standard.owns(url) else { throw CocoaError(.fileWriteNoPermission) }
+        let storage = ShotStorage(root:folder)
+        try storage.prepare(folder)
+        let before = Stamp(url.path,allowEmpty:true)
+        let state = attachment(url,digest:digest,directory:directory)
+        if state == .verified { return false }
+        guard state == .missing || (state == .changed && before != nil) else { throw CocoaError(.fileReadCorruptFile) }
+        let bytes = try source()
+        guard ShotRaster.digest(bytes) == digest, (try? ShotRaster.image(bytes)) != nil else { throw CocoaError(.fileReadCorruptFile) }
+        try Task.checkCancellation()
+        if state == .missing { try ShotStorage.create(bytes,at:url); return true }
+        let history = folder.appendingPathComponent("Recovered.noindex")
+        try storage.prepare(history)
+        let backup = history.appendingPathComponent(digest + "-" + UUID().uuidString + ".bin")
+        try ShotStorage.create(bytes,at:backup)
+        guard before == Stamp(url.path,allowEmpty:true),
+              attachment(url,digest:digest,directory:directory) == .changed,
+              renamex_np(backup.path,url.path,UInt32(RENAME_SWAP)) == 0 else {
+            try? FileManager.default.removeItem(at:backup)
+            throw CocoaError(.fileWriteUnknown)
+        }
+        return true
     }
 
     /// Check library files in one background pass. A second cycle normally does
@@ -92,7 +139,7 @@ enum OriginalAudit {
                       inspect(row,directory:directory) == .verified else { continue }
                 if attachments.contains(row.id) {
                     let url = directory.appendingPathComponent("note-attachments").appendingPathComponent(row.id + ".png")
-                    guard Stamp(url.path) != nil else { continue }
+                    guard attachment(url,digest:row.id,directory:directory) == .verified else { continue }
                 }
                 unchanged.insert(row.id)
             }

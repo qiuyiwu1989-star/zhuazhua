@@ -249,6 +249,22 @@ struct StudioSmoke {
         homeWindow.orderFrontRegardless()
         try await Task.sleep(for:.milliseconds(165))
         try preview(homeView,"home-small")
+        let savedNotes = Notes.shared.records
+        Notes.shared.records = (1...6).map { TextNote(title:"草稿 · 观察与记录 \($0)",markdown:"这一张图如何帮助我们记住问题？") }
+        try await Task.sleep(for:.milliseconds(120))
+        try preview(homeView,"home-mixed")
+        Notes.shared.records = savedNotes
+        var lost = card
+        lost.id = String(repeating:"d",count:64)
+        lost.file = WebsiteCapture.directory.appendingPathComponent(lost.id + ".png").path
+        WebsiteCapture.shared.records = [card,lost]
+        homeWindow.setContentSize(NSSize(width:600,height:535))
+        try await Task.sleep(for:.milliseconds(130))
+        try preview(homeView,"home-repair")
+        WebsiteCapture.shared.records = []
+        try await Task.sleep(for:.milliseconds(110))
+        try preview(homeView,"home-empty")
+        WebsiteCapture.shared.records = [card]
         homeWindow.close()
         try check(WebsiteCapture.shared.records.count == 1 && WebsiteCapture.shared.records.first?.id == card.id,"no unintended homepage imports")
         try await libraryPreviews(card)

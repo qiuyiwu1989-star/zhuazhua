@@ -89,4 +89,38 @@ final class ResearchDeskTests: XCTestCase {
         XCTAssertNil(single.target(in:frames))
         XCTAssertNil(LibraryDrag(at:CGPoint(x:10,y:60),row:p.id,selection:[]).target(in:frames))
     }
+
+    private func home(_ section:String,query:String = "",within:String = "all") -> HomeResults {
+        let trash = TextNote(title:"研讨记录",deletedAt:Date(),markdown:"提问")
+        return HomeResults(items:[n,p,q,.note(trash)],topics:[ResearchTopic(id:"topic",name:"个人记忆")],
+                           membership:[q.id:["topic"],p.id:["topic"]],favorites:[p.id,"absent","note:"+trash.id],
+                           section:section,search:query,searchScope:within)
+    }
+    func testHomeSectionsAreTotalsOfTheActiveLibraryOutsideTheCurrentTopic() {
+        XCTAssertEqual(home("topic").rows.map(\.id),[q.id,p.id])
+        XCTAssertEqual(home("topic").counts,["all":3,"images":1,"notes":1,"quotes":1,"starred":1])
+        XCTAssertEqual(home("starred").rows.map(\.id),[p.id])
+        XCTAssertEqual(home("images").rows.map(\.id),[p.id])
+        XCTAssertEqual(home("notes").rows.map(\.id),[n.id])
+        XCTAssertEqual(home("quotes").rows.map(\.id),[q.id])
+        XCTAssertTrue(home("gone").rows.isEmpty)
+        XCTAssertEqual(home("all").rows.map(\.id),[q.id,p.id,n.id])
+    }
+
+    func testHomeSearchNarrowsMatchesWithoutLosingBrowseScope() {
+        let all = home("notes",query:"提问")
+        XCTAssertEqual(all.rows.map(\.id),[q.id,p.id])
+        XCTAssertEqual(all.counts["all"],2)
+        XCTAssertEqual(all.selected,"all")
+        XCTAssertEqual(home("notes",query:"提问",within:"starred").rows.map(\.id),[p.id])
+        XCTAssertEqual(home("notes",query:"提问",within:"quotes").rows.map(\.id),[q.id])
+        let none = home("notes",query:"提问",within:"notes")
+        XCTAssertTrue(none.rows.isEmpty)
+        XCTAssertEqual(none.counts["all"],2)
+        XCTAssertEqual(none.catalog.count,3)
+        XCTAssertEqual(home("topic",query:"研讨记录").rows.map(\.id),[n.id])
+        XCTAssertEqual(home("topic",query:"  ",within:"notes").rows.map(\.id),[q.id,p.id])
+        XCTAssertEqual(home("notes",query:"个人记忆",within:"images").rows.map(\.id),[p.id])
+        XCTAssertEqual(home("images",query:"研讨记录",within:"gone").selected,"all")
+    }
 }

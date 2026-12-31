@@ -340,4 +340,30 @@ final class NotesTests: XCTestCase {
         XCTAssertNil(saved.remoteConflict)
         XCTAssertNil(saved.error)
     }
+
+    func testReinsertingVerifiedImageRepairsDamagedAttachmentOnly() throws {
+        let root = try temporary()
+        defer { try? FileManager.default.removeItem(at:root) }
+        let notes = Notes(directory:root,telemetryEnabled:false)
+        let first = TextNote(title:"原稿",markdown:"保留文字")
+        let next = TextNote(title:"另一篇",markdown:"重复引用")
+        notes.records = [first,next]
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes:nil,pixelsWide:3,pixelsHigh:3,bitsPerSample:8,samplesPerPixel:3,hasAlpha:false,isPlanar:false,colorSpaceName:.deviceRGB,bytesPerRow:0,bitsPerPixel:0)!
+        let image = try XCTUnwrap(bitmap.representation(using:.jpeg,properties:[:]))
+        notes.attachImageData(image,id:first.id)
+        let before = notes.records[0]
+        let digest = try XCTUnwrap(before.attachments.first)
+        let url = notes.attachmentURL(digest)
+        let damaged = Data("damaged".utf8)
+        try damaged.write(to:url,options:.atomic)
+        notes.attachImageData(image,id:next.id)
+        XCTAssertEqual(notes.records[0],before)
+        XCTAssertEqual(notes.records[1].attachments,[digest])
+        XCTAssertEqual(try Data(contentsOf:url),image)
+        let old = try FileManager.default.contentsOfDirectory(at:url.deletingLastPathComponent().appendingPathComponent("Recovered.noindex"),includingPropertiesForKeys:nil)
+        XCTAssertEqual(old.count,1)
+        XCTAssertEqual(try Data(contentsOf:XCTUnwrap(old.first)),damaged)
+        XCTAssertThrowsError(try OriginalAudit.ensureAttachment(url,digest:String(repeating:"a",count:64),directory:root) { damaged })
+        XCTAssertEqual(try Data(contentsOf:url),image)
+    }
 }

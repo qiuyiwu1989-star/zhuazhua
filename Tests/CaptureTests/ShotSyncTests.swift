@@ -192,7 +192,7 @@ import XCTest
         let prefs = UserDefaults(suiteName: UUID().uuidString)!
         let model = WebsiteCapture(storage:b,preferences:prefs,cookies:{ [] })
         let remote1 = remote(a.row.id)
-        let attachment = b.appendingPathComponent("note-attachments/image.png")
+        let attachment = b.appendingPathComponent("note-attachments/" + a.row.id + ".png")
         let conflicts = try await PictureTransfer.receive(remote1,model:model,directory:b,attachment:attachment,busy:{ false }) {
             try a.row.verifiedImage()
         }
@@ -582,5 +582,108 @@ import XCTest
                 XCTFail("attachment escaped")
             } catch { XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath:outside.path).isEmpty) }
         }
+    }
+
+    func testUnchangedCloudStillChecksDamagedNoteAttachmentAndKeepsOldBytes() async throws {
+        let a = try fixture()
+        defer { try? FileManager.default.removeItem(at:a.root) }
+        let dir = a.root.appendingPathComponent("second")
+        let m = WebsiteCapture(storage:dir,preferences:UserDefaults(suiteName: UUID().uuidString)!,cookies:{ [] })
+        let cloud = remote(a.row.id)
+        let folder = dir.appendingPathComponent("note-attachments")
+        let dest = folder.appendingPathComponent(a.row.id + ".png")
+        _ = try await PictureTransfer.receive(cloud,model:m,directory:dir,attachment:dest,busy:{false}) { a.png }
+        let ready = await OriginalAudit.unchanged([cloud],local:m.records,directory:dir,attachments:[a.row.id])
+        XCTAssertEqual(ready,[a.row.id])
+        let before = m.records
+        for damaged in [Data(repeating:0,count:a.png.count),Data()] {
+            try damaged.write(to:dest,options:.atomic)
+            let stale = await OriginalAudit.unchanged([cloud],local:m.records,directory:dir,attachments:[a.row.id])
+            XCTAssertTrue(stale.isEmpty)
+            _ = try await PictureTransfer.receive(cloud,model:m,directory:dir,attachment:dest,busy:{false}) {
+                XCTFail("verified local original should avoid redownload"); return a.png
+            }
+            XCTAssertEqual(try Data(contentsOf:dest),a.png)
+            let history = folder.appendingPathComponent("Recovered.noindex")
+            let files = (try? FileManager.default.contentsOfDirectory(at:history,includingPropertiesForKeys:nil)) ?? []
+            XCTAssertTrue(files.contains { (try? Data(contentsOf:$0)) == damaged })
+            let after = await OriginalAudit.unchanged([cloud],local:m.records,directory:dir,attachments:[a.row.id])
+            XCTAssertEqual(after,[a.row.id])
+            XCTAssertEqual(m.records,before)
+        }
+    }
+
+    func testExistingAttachmentMustBeManagedAndCannotFollowLinks() async throws {
+        let a = try fixture()
+        defer { try? FileManager.default.removeItem(at:a.root) }
+        let dir = a.root.appendingPathComponent("second")
+        let m = WebsiteCapture(storage:dir,preferences:UserDefaults(suiteName: UUID().uuidString)!,cookies:{ [] })
+        let cloud = remote(a.row.id)
+        let fm = FileManager.default
+        let folder = dir.appendingPathComponent("note-attachments")
+        let dest = folder.appendingPathComponent(a.row.id + ".png")
+        let other = a.root.appendingPathComponent("other.png")
+        try fm.createDirectory(at:folder,withIntermediateDirectories:true)
+        try a.png.write(to:other)
+        _ = try await PictureTransfer.receive(cloud,model:m,directory:dir,attachment:nil,busy:{false}) { a.png }
+        for file in [dest,other,folder.appendingPathComponent("other.png")] {
+            if file == dest { try fm.createSymbolicLink(at:dest,withDestinationURL:other) }
+            do {
+                _ = try await PictureTransfer.receive(cloud,model:m,directory:dir,attachment:file,busy:{false}) { a.png }
+                XCTFail("unexpected path should fail")
+            } catch {}
+            XCTAssertEqual(try Data(contentsOf:other),a.png)
+        }
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath:dest.path),other.path)
+        try fm.removeItem(at:dest)
+        try fm.linkItem(at:other,to:dest)
+        let hits = await OriginalAudit.unchanged([cloud],local:m.records,directory:dir,attachments:[a.row.id])
+        XCTAssertTrue(hits.isEmpty)
+        do {
+            _ = try await PictureTransfer.receive(cloud,model:m,directory:dir,attachment:dest,busy:{false}) { a.png }
+            XCTFail("unexpected link should fail")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf:other),a.png)
+    }
+
+    func testHomeNeverConfusesPastCheckWithLoginOrPendingWork() async throws {
+        let f = try fixture(automatic:true)
+        let last = Date()
+        f.vault.lastChecked = last
+        var row = f.row
+        row.vaultSyncedAt = last
+        var drafts = [TextNote(title:"草稿"),TextNote(title:"已删除",deletedAt:last,markdown:"内容")]
+        func status(_ absent:Int = 0) -> HomeSyncStatus {
+            HomeSyncStatus.current(vault:f.vault,photos:[row],notes:drafts,unreadable:false,missing:absent,sending:false)
+        }
+        XCTAssertEqual(status(),.unverified)
+        StubProtocol.handler = { _ in (200,["days":7,"items":[]]) }
+        let connected = await f.vault.connectWebsite()
+        XCTAssertTrue(connected)
+        XCTAssertEqual(status(),.unverified)
+        f.vault.didVerifyLibrary()
+        f.vault.lastChecked = last
+        XCTAssertEqual(status(),.checked(last))
+        f.vault.checkingLibrary = true
+        XCTAssertEqual(status(),.checking)
+        f.vault.checkingLibrary = false
+        drafts.append(TextNote(markdown:"正文"))
+        XCTAssertEqual(status(),.pending)
+        drafts.removeLast()
+        row.vaultSyncedAt = nil
+        XCTAssertEqual(status(),.pending)
+        row.vaultError = "offline"
+        XCTAssertEqual(status(),.problem)
+        f.vault.automatic = false
+        XCTAssertEqual(status(),.paused)
+        row.remoteConflict = remote(row.id)
+        XCTAssertEqual(status(),.review(1))
+        XCTAssertEqual(status(2),.missing(2))
+        row.remoteConflict = nil
+        f.vault.invalidateWebsite("登录已过期")
+        XCTAssertEqual(status(),.login)
+        XCTAssertEqual(HomeSyncStatus.current(vault:f.vault,photos:[],notes:[],unreadable:true,missing:1,sending:false),.records)
+        XCTAssertTrue(HomeSyncStatus.review(2).attention)
+        XCTAssertFalse(HomeSyncStatus.paused.attention)
     }
 }
