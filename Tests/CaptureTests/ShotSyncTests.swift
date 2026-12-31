@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import XCTest
 @testable import Tendedero
 
@@ -479,5 +480,107 @@ import XCTest
         try fm.removeItem(atPath:f.row.file)
         XCTAssertThrowsError(try f.model.repair(f.row.id,from:personal.appendingPathComponent("example.png")))
         XCTAssertFalse(f.row.originalAvailable)
+    }
+
+    func testReadOnlyAuditDetectsChangesWithoutMovingAnything() async throws {
+        let f = try fixture()
+        let target = URL(fileURLWithPath:f.row.file)
+        let backup = f.root.appendingPathComponent("backup.png")
+        try f.png.write(to:backup)
+        var previous = f.row
+        previous.vaultSyncedAt = Date()
+        f.model.records[0] = previous
+        try f.model.persist()
+        let saved = try Data(contentsOf:f.root.appendingPathComponent("captures.json"))
+        XCTAssertEqual(OriginalAudit.inspect(previous,directory:f.root),.verified)
+        XCTAssertEqual(f.vault.syncState(for:previous),.synced)
+        let other = Data("unrelated".utf8)
+        try other.write(to:target,options:.atomic)
+        XCTAssertNil(OriginalAudit.cached(previous))
+        f.model.checkOriginals()
+        for _ in 0..<200 where f.model.auditProgress != nil { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertEqual(f.model.auditReport?.changed,1)
+        XCTAssertEqual(f.model.auditReport?.verified,0)
+        XCTAssertEqual(try Data(contentsOf:f.root.appendingPathComponent("captures.json")),saved)
+        XCTAssertEqual(try Data(contentsOf:target),other)
+        XCTAssertEqual(f.vault.syncState(for:previous),.missing)
+        XCTAssertTrue(f.vault.description(for:previous).contains("不同"))
+        XCTAssertThrowsError(try previous.verifiedImage())
+        try f.model.repair(previous.id,from:backup)
+        let row = try XCTUnwrap(f.model.records.first)
+        XCTAssertFalse(row.file == previous.file)
+        XCTAssertEqual(row.id,previous.id)
+        XCTAssertEqual(try row.verifiedImage(),f.png)
+        XCTAssertNil(f.model.auditReport)
+        XCTAssertEqual(try Data(contentsOf:target),other)
+        let reopened = WebsiteCapture(storage:f.root,preferences:UserDefaults(suiteName: UUID().uuidString)!,cookies:{ [] })
+        XCTAssertEqual(reopened.records.first?.file,row.file)
+        XCTAssertEqual(try reopened.records.first?.verifiedImage(),f.png)
+    }
+
+    func testAuditClassifiesMissingSymlinkAndChangesToVerifiedBytes() throws {
+        let f = try fixture()
+        let url = URL(fileURLWithPath:f.row.file)
+        let backup = f.root.appendingPathComponent("safe.png")
+        let fm = FileManager.default
+        XCTAssertEqual(OriginalAudit.inspect(f.row,directory:f.root),.verified)
+        try fm.moveItem(at:url,to:backup)
+        XCTAssertEqual(try OriginalAudit.scan([f.row],directory:f.root).missing,1)
+        try fm.createSymbolicLink(at:url,withDestinationURL:backup)
+        XCTAssertEqual(try OriginalAudit.scan([f.row],directory:f.root).unreadable,1)
+        XCTAssertFalse(f.row.originalAvailable)
+        try f.model.repair(f.row.id,from:backup)
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath:url.path),backup.path)
+        XCTAssertEqual(try OriginalAudit.scan(f.model.records,directory:f.root).verified,1)
+        XCTAssertEqual(try Data(contentsOf:backup),f.png)
+    }
+
+    func testRestoringAFileWithUnchangedMetadataRefreshesTheLibrary() async throws {
+        let a = try fixture()
+        let dir = a.root.appendingPathComponent("restored")
+        let m = WebsiteCapture(storage:dir,preferences:UserDefaults(suiteName: UUID().uuidString)!,cookies:{ [] })
+        let cloud = remote(a.row.id)
+        _ = try await PictureTransfer.receive(cloud,model:m,directory:dir,attachment:nil,busy:{false}) { a.png }
+        let row = try XCTUnwrap(m.records.first)
+        let target = URL(fileURLWithPath:row.file)
+        let unchanged = await OriginalAudit.unchanged([cloud],local:m.records,directory:dir,attachments:[])
+        XCTAssertEqual(unchanged,[row.id])
+        let requiresAttachment = await OriginalAudit.unchanged([cloud],local:m.records,directory:dir,attachments:[row.id])
+        XCTAssertTrue(requiresAttachment.isEmpty)
+        try FileManager.default.removeItem(at:target)
+        let missing = await OriginalAudit.unchanged([cloud],local:m.records,directory:dir,attachments:[])
+        XCTAssertTrue(missing.isEmpty)
+        var refreshed = false
+        let observation = m.objectWillChange.sink { refreshed = true }
+        defer { observation.cancel() }
+        _ = try await PictureTransfer.receive(cloud,model:m,directory:dir,attachment:nil,busy:{false}) { a.png }
+        XCTAssertTrue(refreshed)
+        XCTAssertEqual(try row.verifiedImage(),a.png)
+        XCTAssertEqual(m.records.first,row)
+        try Data("changed".utf8).write(to:target,options:.atomic)
+        do {
+            _ = try await PictureTransfer.receive(cloud,model:m,directory:dir,attachment:nil,busy:{false}) {
+                XCTFail("should not overwrite"); return a.png
+            }
+            XCTFail("different local bytes")
+        } catch { XCTAssertFalse(row.originalAvailable) }
+        XCTAssertEqual(try Data(contentsOf:target),Data("changed".utf8))
+    }
+
+    func testAttachmentCannotEscapeThroughSymlinkOrOtherDirectory() async throws {
+        let a = try fixture()
+        let dir = a.root.appendingPathComponent("safe")
+        let m = WebsiteCapture(storage:dir,preferences:UserDefaults(suiteName: UUID().uuidString)!,cookies:{ [] })
+        let outside = a.root.appendingPathComponent("outside")
+        try FileManager.default.createDirectory(at:outside,withIntermediateDirectories:true)
+        let link = dir.appendingPathComponent("note-attachments")
+        try FileManager.default.createSymbolicLink(at:link,withDestinationURL:outside)
+        for folder in [outside,link] {
+            do {
+                let dest = folder.appendingPathComponent(a.row.id+".png")
+                _ = try await PictureTransfer.receive(remote(a.row.id),model:m,directory:dir,attachment:dest,busy:{false}) { a.png }
+                XCTFail("attachment escaped")
+            } catch { XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath:outside.path).isEmpty) }
+        }
     }
 }

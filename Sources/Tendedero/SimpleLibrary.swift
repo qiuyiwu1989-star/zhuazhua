@@ -298,7 +298,7 @@ private struct SimpleRow: View {
         let date = item.date.formatted(date:.abbreviated,time:.shortened)
         Group {
             if gallery, case .picture(let photo) = item {
-                DeskImage(path:photo.file,pixels:640)
+                DeskImage(path:photo.file,pixels:640,digest:photo.id)
                     .frame(maxWidth:.infinity).frame(height:height)
                     .background(DeskStyle.muted).clipShape(shape)
                     .overlay(shape.strokeBorder(hovered ? DeskStyle.ink : Color.primary.opacity(0.07)))
@@ -306,7 +306,7 @@ private struct SimpleRow: View {
             } else {
                 HStack(spacing:15) {
                     if case .picture(let photo) = item {
-                        DeskImage(path:photo.file,pixels:132).frame(width:44,height:44)
+                        DeskImage(path:photo.file,pixels:132,digest:photo.id).frame(width:44,height:44)
                             .background(DeskStyle.muted).clipShape(RoundedRectangle(cornerRadius:6))
                     } else {
                         Image(systemName:item.symbol).font(.system(size:17)).foregroundStyle(item.tint)
@@ -342,7 +342,7 @@ struct LibraryPictureMenu:View {
             Button("标注副本…",systemImage:"pencil.tip") { ShotStudio.shared.edit(url) }
             Button("贴到桌面",systemImage:"pin") { ShotPins.shared.pin(url) }
             Button("复制图片",systemImage:"doc.on.doc") {
-                if let image = try? ShotRaster.image(ShotRaster.load(url)),let data = try? ShotRaster.png(image) {
+                if let image = try? ShotRaster.image(record.verifiedImage()),let data = try? ShotRaster.png(image) {
                     ShotClipboard.put(data)
                 }
             }

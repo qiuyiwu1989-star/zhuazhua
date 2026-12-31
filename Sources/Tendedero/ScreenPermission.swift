@@ -39,19 +39,33 @@ final class ScreenPermission: ObservableObject {
     private var generation = 0
 
     func refresh() {
-        guard !testing else { return }
-        state = .preflight(CGPreflightScreenCaptureAccess())
-        lastTested = nil
+        refresh(preflight:CGPreflightScreenCaptureAccess())
     }
+    func refresh(preflight:Bool) {
+        guard !testing else { return }
+        // Returning from a system dialog may deliver a stale preflight value.
+        // Keep the last measured result with its time, and flag any discrepancy.
+        if lastTested != nil {
+            if case .unavailable = state { return }
+            if state == .verified || state == .denied {
+                preflightDiffers = preflight != state.ready
+                return
+            }
+        }
+        state = .preflight(preflight)
+    }
+    @Published private(set) var preflightDiffers = false
     func record(_ outcome:ScreenCheck) {
         generation += 1
         state = outcome
+        preflightDiffers = false
         lastTested = Date()
         testing = false
     }
     func test() {
         guard !testing else { return }
         testing = true
+        preflightDiffers = false
         state = .checking
         lastTested = nil
         generation += 1
@@ -106,20 +120,21 @@ struct ScreenPermissionRow: View {
         VStack(alignment:.leading,spacing:10) {
             HStack {
                 if access.testing { ProgressView().controlSize(.small) }
-                Label(state.title,systemImage:state.ready ? "checkmark.circle.fill" : "lock")
-                    .foregroundStyle(state.ready ? Color.green : state == .checking ? Color.secondary : Color.orange)
+                Label(access.preflightDiffers ? "授权状态有变化，请重新检测" : state.title,
+                      systemImage:access.preflightDiffers ? "arrow.clockwise" : state.ready ? "checkmark.circle.fill" : "lock")
+                    .foregroundStyle(access.preflightDiffers ? Color.orange : state.ready ? Color.green : state == .checking ? Color.secondary : Color.orange)
                 Spacer()
                 Button("检测截屏权限") { access.test() }.disabled(access.testing)
                 Button("系统设置…",action:ShotStudio.openPermissionSettings)
             }
             if let date = access.lastTested {
-                Text("上次检测 " + date.formatted(date:.omitted,time:.standard))
+                Text("上次检测 " + date.formatted(date:.omitted,time:.standard) + (access.preflightDiffers ? " · " + state.title : ""))
                     .font(.caption).foregroundStyle(.secondary)
             }
             if case .unavailable(let reason) = state {
                 Text(reason).font(.callout).textSelection(.enabled)
             }
-            if !state.ready && !access.testing {
+            if (!state.ready || access.preflightDiffers) && !access.testing {
                 Text("检测只查询可用屏幕，不截取画面。首次使用时请按系统提示允许。开关已打开时，请完全退出并重新打开爪爪，再点检测。")
                     .font(.callout).fixedSize(horizontal:false,vertical:true)
                 if let url = ScreenPermission.appURL {

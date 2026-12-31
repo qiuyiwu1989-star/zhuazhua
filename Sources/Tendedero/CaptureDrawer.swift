@@ -116,7 +116,7 @@ struct CaptureDrawerView: View {
                         ForEach(Array(matches.enumerated()).filter { $0.offset % 4 == column }.map(\.element)) { record in
                             VStack(alignment: .leading, spacing: 6) {
                                 if record.originalAvailable {
-                                    DeskImage(path:record.file,pixels:680).frame(maxWidth:.infinity)
+                                    DeskImage(path:record.file,pixels:680,digest:record.id).frame(maxWidth:.infinity)
                                         .contentShape(Rectangle()).onTapGesture { preview = record }
                                 } else {
                                     Button { preview = record } label: {
@@ -221,7 +221,7 @@ struct CaptureDetail: View {
                     }
                 }
                 if record.originalAvailable {
-                    DeskImage(path:record.file,pixels:2200).frame(maxHeight:.infinity)
+                    DeskImage(path:record.file,pixels:2200,digest:record.id).frame(maxHeight:.infinity)
                 } else {
                     ContentUnavailableView {
                         Label("原图缺失",systemImage:"questionmark.folder")

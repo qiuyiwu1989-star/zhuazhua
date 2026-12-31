@@ -96,7 +96,7 @@ struct OriginalRecoveryView: View {
                     }
                 }.frame(minHeight:120)
             } else { Spacer() }
-            Text("恢复会把原图复制到本机资料库，并沿用现有同步设置。备份和原有备注保持不变。")
+            Text("只复制校验一致的原图，沿用现有同步设置。同名文件、备份和备注均保留。")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             HStack {
                 Button(scanner == nil ? "关闭" : "停止查找") {

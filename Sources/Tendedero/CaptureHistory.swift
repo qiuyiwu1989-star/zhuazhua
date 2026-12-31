@@ -81,7 +81,7 @@ struct CaptureHistory: View {
                         let state = vault.syncState(for:row)
                         HStack {
                             if row.originalAvailable {
-                                DeskImage(path:row.file,pixels:96).frame(width:40,height:40)
+                                DeskImage(path:row.file,pixels:96,digest:row.id).frame(width:40,height:40)
                             } else {
                                 Image(systemName:state.symbol).frame(width:40,height:40)
                             }
@@ -106,7 +106,7 @@ struct CaptureHistory: View {
                     VStack(alignment:.leading,spacing:12) {
                         Text(row.name).font(.headline).lineLimit(2).textSelection(.enabled)
                         if row.originalAvailable {
-                            DeskImage(path:row.file,pixels:850).frame(maxWidth:.infinity).frame(height:150)
+                            DeskImage(path:row.file,pixels:850,digest:row.id).frame(maxWidth:.infinity).frame(height:150)
                                 .onTapGesture(count:2) { open(row) }
                         }
                         PictureActions(record:row,model:model,vault:vault,dirty:drafts[row.id] != nil)

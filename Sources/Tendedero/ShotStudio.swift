@@ -134,7 +134,7 @@ final class ShotStudio {
 
     func edit(_ url:URL) {
         do {
-            let target:ShotDestination = ShotStorage.standard.owns(url) ? .personal : .library
+            let target:ShotDestination = ShotStorage.destinationForCopy(of:url)
             let flat = try ShotRaster.load(url)
             let row = WebsiteCapture.shared.records.first { $0.file == url.path || $0.source == url.path }
             let source = row?.shotOrigin

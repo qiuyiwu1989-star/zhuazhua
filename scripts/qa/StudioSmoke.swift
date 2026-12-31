@@ -67,7 +67,7 @@ struct StudioSmoke {
         local.remoteConflict = RemoteLibrary.Picture(digest:card.id,name:local.name,note:"用图片和文字建立新的联系。",
                 tags:"学习, 设计",ocr:local.ocrText!,collectedAt:"2026-01-01T02:00:00Z",
                 modifiedAt:"2026-01-02T04:00:00Z",mime:"image/png")
-        var missing = CaptureRecord(id:String(repeating:"0",count:64),source:"",file:card.file + ".missing",
+        var missing = CaptureRecord(id:String(repeating:"0",count:64),source:"",file:WebsiteCapture.directory.appendingPathComponent(String(repeating:"0",count:64)+".png").path,
                                     name:"旧图.png",created:Date())
         missing.state = "待重试"
         model.records = [local,missing]
@@ -88,6 +88,11 @@ struct StudioSmoke {
         window.orderFrontRegardless()
         try await Task.sleep(for:.milliseconds(350))
         try preview(settings,"sync")
+        model.checkOriginals()
+        for _ in 0..<100 where model.auditProgress != nil { try await Task.sleep(for:.milliseconds(10)) }
+        try check(model.auditReport?.verified == 1 && model.auditReport?.missing == 1,"originals verified off the main thread")
+        try await Task.sleep(for:.milliseconds(150))
+        try preview(settings,"audit")
         model.showRecords(.all,first:card.id)
         try await Task.sleep(for:.milliseconds(300))
         try preview(settings,"history")
@@ -236,6 +241,15 @@ struct StudioSmoke {
         try check(try ShotRaster.load(cards[0].url) == initial,"first card still opens original")
         try check(try ShotRaster.load(cards[1].url) == result,"second card opens replacement")
         try check(line.hang(changing,quietly:true) == nil && line.liveCount == 2,"no duplicate after second notification")
+        try initial.write(to:changing,options:.atomic)
+        let whenOffline = Line()
+        try check(whenOffline.liveCount == 2,"restart after source replacement keeps both cards")
+        for item in whenOffline.items {
+            try check(ShotRaster.digest(try ShotRaster.load(item.url)) == item.recordID,"restored card still opens its own bytes")
+        }
+        try FileManager.default.removeItem(at:changing)
+        line.prune()
+        try check(line.liveCount == 2 && line.items.allSatisfy { $0.url != changing },"moving source keeps library card")
         try initial.write(to:changing,options:.atomic)
         _ = line.hang(changing,quietly:true)
         try check(line.liveCount == 2 && WebsiteCapture.shared.records.count == 2,"returning to a previous version reuses card")

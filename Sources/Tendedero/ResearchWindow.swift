@@ -161,9 +161,16 @@ struct DeskButton: ButtonStyle {
 }
 
 struct DeskImage: View {
-    let path: String
+    let path:String
     var pixels = 150
-    @State private var bitmap: NSImage?
+    var digest:String? = nil
+    @State private var bitmap:NSImage?
+    @State private var loadedKey:String?
+    @State private var unavailable = false
+    private var imageKey:String {
+        let info = OriginalAudit.Stamp(path)
+        return "\(pixels)|\(path)|\(digest ?? "")|\(info?.node ?? 0)|\(info?.changed ?? 0)|\(info?.changedNS ?? 0)"
+    }
     private static let cache: NSCache<NSString,NSImage> = {
         let c = NSCache<NSString,NSImage>()
         c.totalCostLimit = 44 * 1024 * 1024
@@ -171,25 +178,34 @@ struct DeskImage: View {
         return c
     }()
     var body: some View {
+        let identity = imageKey
+        let blocked = digest.flatMap { OriginalAudit.cached(path:path,digest:$0) }.map { $0 != .verified } ?? false
         Group {
-            if let bitmap { Image(nsImage: bitmap).resizable().scaledToFit() }
-            else { Image(systemName: "photo").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight:.infinity) }
+            if !blocked, let bitmap, loadedKey == identity { Image(nsImage:bitmap).resizable().scaledToFit() }
+            else if blocked || (unavailable && loadedKey == identity) {
+                Image(systemName:"questionmark.folder").foregroundStyle(.secondary)
+                    .frame(maxWidth:.infinity,maxHeight:.infinity).accessibilityLabel("原图不可用")
+            } else { Image(systemName:"photo").foregroundStyle(.secondary).frame(maxWidth:.infinity,maxHeight:.infinity) }
         }
-        .task(id: path) {
-            let key = "\(pixels)|\(path)" as NSString
-            if let image = Self.cache.object(forKey: key) { bitmap = image; return }
-            bitmap = nil
-            let result = await Task.detached(priority: .userInitiated) { [path, pixels] () -> CGImage? in
-                guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) else { return nil }
-                let options = [kCGImageSourceCreateThumbnailFromImageAlways: true,
-                               kCGImageSourceThumbnailMaxPixelSize: pixels,
-                               kCGImageSourceCreateThumbnailWithTransform: true,
-                               kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+        .task(id:identity) {
+            bitmap = nil; unavailable = false; loadedKey = identity
+            let key = identity as NSString
+            if let image = Self.cache.object(forKey:key) { bitmap = image; return }
+            let result = await Task.detached(priority:.userInitiated) { [path,pixels,digest] () -> CGImage? in
+                let url = URL(fileURLWithPath:path)
+                guard OriginalLocation.regularFile(url), let bytes = try? ShotRaster.load(url),
+                      digest == nil || ShotRaster.digest(bytes) == digest,
+                      let src = CGImageSourceCreateWithData(bytes as CFData,nil), ShotRaster.readable(src) else { return nil }
+                let options = [kCGImageSourceCreateThumbnailFromImageAlways:true,
+                               kCGImageSourceThumbnailMaxPixelSize:pixels,
+                               kCGImageSourceCreateThumbnailWithTransform:true,
+                               kCGImageSourceShouldCacheImmediately:true] as CFDictionary
                 return CGImageSourceCreateThumbnailAtIndex(src,0,options)
             }.value
-            guard let result, !Task.isCancelled else { return }
-            let image = NSImage(cgImage: result, size: .zero)
-            Self.cache.setObject(image, forKey: key, cost: result.bytesPerRow * result.height)
+            guard !Task.isCancelled, loadedKey == identity else { return }
+            guard let result else { unavailable = true; return }
+            let image = NSImage(cgImage:result,size:.zero)
+            Self.cache.setObject(image,forKey:key,cost:result.bytesPerRow * result.height)
             bitmap = image
         }
     }
@@ -234,7 +250,7 @@ struct DeskListRow: View {
                 }
             }.frame(maxWidth:.infinity,alignment:.leading)
             if case .picture(let record) = item {
-                DeskImage(path: record.file).frame(width: 58, height: 52)
+                DeskImage(path:record.file,digest:record.id).frame(width: 58, height: 52)
                     .clipShape(RoundedRectangle(cornerRadius: 5))
             }
         }

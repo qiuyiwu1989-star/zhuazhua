@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum CaptureFilter: String, CaseIterable {
-    case all = "全部图片", pending = "待同步", retry = "同步未完成", missing = "原图缺失"
+    case all = "全部图片", pending = "待同步", retry = "同步未完成", missing = "原图不可用"
     case conflict = "版本不同", synced = "已同步", workspace = "工作区待重试"
 
     func includes(_ state: CaptureSyncState, workspaceRetry: Bool) -> Bool {
@@ -102,6 +102,20 @@ struct SyncOverview: View {
                 Spacer()
                 Button("全部图片") { model.showRecords(.all,first:model.records.first?.id) }
             }
+            HStack {
+                if let count = model.auditProgress {
+                    ProgressView().controlSize(.small)
+                    Text("正在核对本机原图 \(count) / \(model.records.count)")
+                    Spacer()
+                    Button("取消检查") { model.cancelAudit() }
+                } else {
+                    Text(model.auditReport?.summary ?? "逐张核对原图内容，只读取本机资料库。")
+                        .font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                    Spacer()
+                    Button(model.auditReport == nil ? "检查本机原图" : "重新检查") { model.checkOriginals() }
+                        .disabled(model.records.isEmpty || !model.syncReadable)
+                }
+            }
             if let first = different.first {
                 issue("有 \(different.count) 张图片的修改不同",icon:"rectangle.split.2x1",action:"核对版本") {
                     model.showRecords(.conflict,first:first.id)
@@ -140,7 +154,7 @@ struct SyncOverview: View {
             }
             if let first = missing.first {
                 HStack {
-                    Label("\(missing.count) 张原图缺失，记录仍保留",systemImage:"questionmark.folder")
+                    Label("\(missing.count) 张原图不可用，记录仍保留",systemImage:"questionmark.folder")
                         .foregroundStyle(.orange)
                     Spacer()
                     Button("查看记录") { model.showRecords(.missing,first:first.id) }

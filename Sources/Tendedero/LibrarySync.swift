@@ -259,9 +259,14 @@ enum Merge {
             if removedBefore != removals || removed != removals { removed = removals }
             let noteConflicts = try notes.receive(cloud)
             var failures = 0, imageConflicts = 0
-            for (i,p) in cloud.pictures.enumerated() {
+            let attachments = Set(notes.records.flatMap(\.attachments))
+            let prior = images.records
+            let checkedIDs = await OriginalAudit.unchanged(cloud.pictures,local:prior,directory:dir,attachments:attachments)
+            try Task.checkCancellation()
+            let unchanged = prior == images.records ? checkedIDs : []
+            for (i,p) in cloud.pictures.enumerated() where !unchanged.contains(p.digest) {
                 guard vault.allowsAutomatic(activeRevision), vault.sessionConnected else { return }
-                do { imageConflicts += try await picture(p,i,cloud.pictures.count) }
+                do { imageConflicts += try await picture(p,i,cloud.pictures.count,attachments:attachments) }
                 catch is CancellationError { return }
                 catch {
                     if !vault.sessionConnected { throw error }
@@ -294,8 +299,8 @@ enum Merge {
             vault.libraryStatus = "未完成核对，稍后自动重试 · " + error.localizedDescription
         }
     }
-    func picture(_ p:RemoteLibrary.Picture,_ i:Int,_ count:Int) async throws -> Int {
-        let attachment = notes.records.contains { $0.attachments.contains(p.digest) } ? notes.attachmentURL(p.digest) : nil
+    private func picture(_ p:RemoteLibrary.Picture,_ i:Int,_ count:Int,attachments:Set<String>) async throws -> Int {
+        let attachment = attachments.contains(p.digest) ? notes.attachmentURL(p.digest) : nil
         return try await PictureTransfer.receive(p,model:images,directory:dir,attachment:attachment,
             busy:{ self.vault.isSyncing(p.digest) }) {
                 self.vault.libraryStatus = "正在恢复原图 \(i+1)/\(count)"
@@ -328,6 +333,15 @@ enum Merge {
         // Always verify a new download, and also an orphan already on disk.
         let missing = !fm.fileExists(atPath:url.path)
         guard missing || OriginalLocation.regularFile(url) else { throw CocoaError(.fileReadCorruptFile) }
+        if !missing, let prior {
+            let status = await Task.detached(priority:.utility) {
+                OriginalAudit.inspect(prior,directory:dir)
+            }.value
+            guard status == .verified else {
+                model.objectWillChange.send()
+                throw CaptureFailure(message:"原图内容与记录不一致，已保留本机文件")
+            }
+        }
         if missing || prior == nil {
             let data = missing ? try await download() : try ShotRaster.load(url)
             let valid = await Task.detached(priority:.utility) {
@@ -339,13 +353,25 @@ enum Merge {
                 if fm.fileExists(atPath:url.path) {
                     guard try ShotRaster.load(url) == data else { throw CocoaError(.fileReadCorruptFile) }
                 } else { try ShotStorage.create(data,at:url) }
+                if prior != nil {
+                    model.auditReport = nil
+                    model.objectWillChange.send()
+                }
             }
         }
         if let a = attachment, !fm.fileExists(atPath:a.path) {
-            let bytes = try ShotRaster.load(url)
-            guard ShotRaster.digest(bytes) == p.digest else { throw CocoaError(.fileReadCorruptFile) }
-            try fm.createDirectory(at:a.deletingLastPathComponent(),withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+            let folder = a.deletingLastPathComponent()
+            guard folder.standardizedFileURL.path == dir.appendingPathComponent("note-attachments").standardizedFileURL.path else {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            let bytes = try await Task.detached(priority:.utility) {
+                let data = try ShotRaster.load(url)
+                guard ShotRaster.digest(data) == p.digest else { throw CocoaError(.fileReadCorruptFile) }
+                return data
+            }.value
+            try ShotStorage(root:folder).prepare(folder)
             try ShotStorage.create(bytes,at:a)
+            model.objectWillChange.send()
         }
         guard prior == model.records.first(where:{ $0.id == p.digest }), !busy() else { return 0 }
         if let prior {
@@ -360,12 +386,7 @@ enum Merge {
                 }
                 return 1
             }
-            if prior.requiresSync && equal {
-                // A server response can be lost after a successful upload.
-                // Verify the actual original before turning the local badge green.
-                _ = try await Task.detached(priority:.utility) { try prior.verifiedImage() }.value
-                guard model.records.first(where:{$0.id == p.digest}) == prior, !busy() else { return 0 }
-            }
+            // The file was verified above, including after a lost acknowledgment.
         }
         var row = try prior ?? CaptureRecord(id:p.digest,source:url.path,file:url.path,name:p.name,created:date(p.collectedAt))
         row.remoteStamp = p.modifiedAt

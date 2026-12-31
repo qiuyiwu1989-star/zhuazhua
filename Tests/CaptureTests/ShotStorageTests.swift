@@ -322,4 +322,37 @@ import XCTest
         try await Task.sleep(for:.milliseconds(450))
         XCTAssertEqual(arrivals,["after.png"])
     }
+
+    func testClipboardPinsAndEditsStayOnThisMac() throws {
+        let (folder,board,png) = try fixture()
+        let path = Inbox.folder.appendingPathComponent("Clipboard isolated.png")
+        XCTAssertEqual(ShotStorage.destinationForCopy(of:path),.personal)
+        XCTAssertEqual(ShotStorage.destinationForCopy(of:ShotStorage.standard.privateFolder.appendingPathComponent("test.png")),.personal)
+        XCTAssertEqual(ShotStorage.destinationForCopy(of:folder.appendingPathComponent("Clipboard isolated.png")),.library)
+        XCTAssertEqual(ShotStorage.destinationForCopy(of:Inbox.folder.appendingPathComponent("screenshot.png")),.library)
+        XCTAssertTrue(ShotClipboard.put(png,on:board,temporary:ShotStorage.destinationForCopy(of:path) != .library))
+        XCTAssertTrue(ShotClipboard.isRestricted(board))
+        XCTAssertTrue(board.types?.contains(ShotClipboard.transient) == true)
+        XCTAssertFalse(board.types?.contains(.fileURL) == true)
+    }
+
+    func testScreenReactivationKeepsMeasuredResultAndSurfacesContradictoryHints() {
+        let permission = ScreenPermission()
+        permission.refresh(preflight:false)
+        XCTAssertEqual(permission.state,.unconfirmed)
+        permission.record(.verified)
+        let time = permission.lastTested
+        permission.refresh(preflight:false)
+        XCTAssertEqual(permission.state,.verified)
+        XCTAssertEqual(permission.lastTested,time)
+        XCTAssertTrue(permission.preflightDiffers)
+        permission.refresh(preflight:true)
+        XCTAssertFalse(permission.preflightDiffers)
+        permission.record(.denied)
+        permission.refresh(preflight:true)
+        XCTAssertEqual(permission.state,.denied)
+        XCTAssertTrue(permission.preflightDiffers)
+        permission.record(.verified)
+        XCTAssertFalse(permission.preflightDiffers)
+    }
 }

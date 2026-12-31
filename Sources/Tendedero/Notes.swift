@@ -257,7 +257,7 @@ final class Notes: ObservableObject {
             let digest = ShotRaster.digest(bytes)
             note.markdown += "\n\n![图片](/api/zhuazhua/image/\(digest))\n"
             if let error = Self.validationError(note) { message = error; return }
-            try FileManager.default.createDirectory(at: attachmentDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try ShotStorage(root:attachmentDirectory).prepare(attachmentDirectory)
             let local = attachmentDirectory.appendingPathComponent(digest + ".png")
             if FileManager.default.fileExists(atPath:local.path) {
                 guard OriginalLocation.regularFile(local), try ShotRaster.load(local) == bytes else {
@@ -592,6 +592,22 @@ struct NoteBlock: Identifiable, Equatable {
         return line.contains("|") && parts.allSatisfy { $0.range(of: "^:?-{3,}:?$", options: .regularExpression) != nil }
     }
 }
+private struct NoteImagePreview:View {
+    let digest:String
+    @ObservedObject private var images = WebsiteCapture.shared
+    var body:some View {
+        let attachment = Notes.localAttachment(digest)
+        let row = images.records.first { $0.id == digest }
+        if Merge.valid(digest), let row, row.originalAvailable {
+            DeskImage(path:row.file,pixels:1500,digest:digest)
+        } else if Merge.valid(digest), OriginalLocation.regularFile(attachment) {
+            DeskImage(path:attachment.path,pixels:1500,digest:digest)
+        } else {
+            Label("本机暂无这张附件图片",systemImage:"photo").foregroundStyle(.secondary)
+        }
+    }
+}
+
 struct MarkdownNotePreview: View {
     let markdown: String
     var body: some View {
@@ -608,9 +624,7 @@ struct MarkdownNotePreview: View {
                     case .list(let marker):
                         HStack(alignment:.top) { Text(marker).frame(minWidth:18,alignment:.trailing); Text(Self.inline(block.text)).textSelection(.enabled) }
                     case .image(let digest):
-                        if let image = Self.localImage(digest) {
-                            Image(nsImage:image).resizable().scaledToFit()
-                        } else { Label("本机没有这张附件图片",systemImage:"photo").foregroundStyle(.secondary) }
+                        NoteImagePreview(digest:digest)
                     case .table(let rows):
                         ScrollView(.horizontal) {
                             Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
@@ -637,10 +651,6 @@ struct MarkdownNotePreview: View {
                 }
             }.font(.system(size: 16)).lineSpacing(7).padding(28).frame(maxWidth: 860, alignment: .leading).frame(maxWidth:.infinity,alignment:.center)
         }.background(Color(nsColor:.textBackgroundColor))
-    }
-    static func localImage(_ digest: String) -> NSImage? {
-        if let image = NSImage(contentsOf: Notes.localAttachment(digest)) { return image }
-        return WebsiteCapture.shared.records.first(where: { $0.id == digest }).flatMap { NSImage(contentsOfFile: $0.file) }
     }
     static func imageDigest(_ text:String) -> String? {
         guard let range = text.range(of:"/api/zhuazhua/image/"), let end = text[range.upperBound...].firstIndex(of:")") else { return nil }

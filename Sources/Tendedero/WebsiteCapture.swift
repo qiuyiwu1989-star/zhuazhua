@@ -91,7 +91,11 @@ final class WebsiteCapture: ObservableObject {
     }
     var onSettings: (() -> Void)?
     private var active = Set<String>()
-    private let storage: URL
+    let storage: URL
+    @Published var auditReport:OriginalAudit.Report?
+    @Published var auditProgress:Int?
+    var auditTask:Task<Void,Never>?
+    var auditID:UUID?
     private let preferences: UserDefaults
     private let suppliedSession: URLSession?
     private let cookiesProvider: () async -> [HTTPCookie]
@@ -207,6 +211,7 @@ final class WebsiteCapture: ObservableObject {
                     do { try persist() } catch { records[i] = old; throw error }
                 }
                 if ocrEnabled && old.ocrText == nil { recognize(id) }
+                objectWillChange.send()
             }
             return records.first(where:{ $0.id == id }) ?? old
         }
@@ -244,13 +249,27 @@ final class WebsiteCapture: ObservableObject {
         guard ShotRaster.digest(bytes) == id, (try? ShotRaster.image(bytes)) != nil else {
             throw CaptureFailure(message:"文件与原图不一致，记录保持不变")
         }
-        _ = try store(bytes,source:url,name:row.name,origin:row.shotOrigin,allowAutomatic:false)
-        if let i = records.firstIndex(where:{ $0.id == id }), records[i].originalAvailable {
-            records[i].vaultError = nil
-            try persist()
-            if ocrEnabled && usesProductionLibrary && VaultSync.shared.automatic && !recognizing.contains(id) {
-                VaultSync.shared.enqueue([id],model:self,automaticRequest:true)
+        guard row.belongs(to:storage) else { throw CaptureFailure(message:"原图位置异常，已停止恢复") }
+        let occupied = URL(fileURLWithPath:row.file)
+        var info = stat()
+        if lstat(occupied.path,&info) == 0 {
+            // Never overwrite or move a mismatched or unreadable file, including a symlink.
+            let ext = OriginalLocation.safeExtension(occupied.pathExtension,bytes:bytes)
+            let target = storage.appendingPathComponent(id+".recovered-"+UUID().uuidString+"."+ext)
+            try ShotStorage.create(bytes,at:target)
+            try updateRecord(id) { record in
+                if record.source == record.file { record.source = target.path }
+                record.file = target.path
+                record.vaultError = nil
             }
+            if ocrEnabled && row.ocrText == nil { recognize(id) }
+        } else {
+            guard errno == ENOENT else { throw CocoaError(.fileReadNoPermission) }
+            _ = try store(bytes,source:url,name:row.name,origin:row.shotOrigin,allowAutomatic:false)
+        }
+        auditReport = nil
+        if ocrEnabled && usesProductionLibrary && VaultSync.shared.automatic && !recognizing.contains(id) {
+            VaultSync.shared.enqueue([id],model:self,automaticRequest:true)
         }
     }
     func locate(_ id:String) {

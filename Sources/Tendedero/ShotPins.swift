@@ -10,7 +10,7 @@ final class ShotPins:ObservableObject {
     func pin(_ url:URL) {
         do {
             let image = try ShotRaster.image(ShotRaster.load(url))
-            pin(image,destination:ShotStorage.standard.owns(url) ? .personal : .library)
+            pin(image,destination:ShotStorage.destinationForCopy(of:url))
         } catch { HighlightUI.shared.notice("无法贴图 · \(error.localizedDescription)") }
     }
     func pin(_ image:CGImage,destination:ShotDestination) {

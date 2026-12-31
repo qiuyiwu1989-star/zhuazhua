@@ -235,7 +235,7 @@ struct DeskReader<Actions:View>: View {
                         }
                     }
                     Button { openImage(r) } label: {
-                        DeskImage(path:r.file,pixels:1500)
+                        DeskImage(path:r.file,pixels:1500,digest:r.id)
                             .frame(maxWidth:.infinity).frame(height:max(120,back == nil ? geo.size.height * 0.56 : geo.size.height - (r.note.isEmpty ? 48 : 84)))
                             .background(DeskStyle.muted,in:RoundedRectangle(cornerRadius:10))
                             .contentShape(Rectangle())
@@ -270,7 +270,7 @@ struct DeskReader<Actions:View>: View {
         case .quote(let row): copied = copyText(row.text)
         case .note(let row): copied = copyText(row.markdown)
         case .picture(let row):
-            if let image = try? ShotRaster.image(ShotRaster.load(URL(fileURLWithPath:row.file))),
+            if let image = try? ShotRaster.image(row.verifiedImage()),
                let data = try? ShotRaster.png(image) { copied = ShotClipboard.put(data) }
         }
         if !copied { HighlightUI.shared.notice("没有复制成功，请检查本机原件") }

@@ -260,9 +260,17 @@ extension ShotStorage {
         return path == home || path.hasPrefix(home + "/")
     }
     static func isLocalClipboardFile(_ url:URL) -> Bool {
-        url.lastPathComponent.hasPrefix("Clipboard ") &&
-        url.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path ==
-        Inbox.folder.standardizedFileURL.resolvingSymlinksInPath().path
+        let inbox = Inbox.folder.standardizedFileURL.resolvingSymlinksInPath().path
+        func inside(_ file:URL) -> Bool {
+            file.lastPathComponent.hasPrefix("Clipboard ") &&
+            file.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path == inbox
+        }
+        return inside(url) || inside(url.standardizedFileURL.resolvingSymlinksInPath())
+    }
+    static func destinationForCopy(of url:URL) -> ShotDestination {
+        // Editing or pinning a passively collected clipboard item is not
+        // consent to upload a new copy. Joining the library is a separate action.
+        standard.owns(url) || isLocalClipboardFile(url) ? .personal : .library
     }
 }
 

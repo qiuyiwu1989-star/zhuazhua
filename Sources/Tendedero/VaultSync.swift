@@ -21,7 +21,8 @@ enum CaptureSyncState: Hashable {
 
 extension CaptureRecord {
     var originalAvailable:Bool {
-        OriginalLocation.regularFile(URL(fileURLWithPath:file))
+        if let checked = OriginalAudit.cached(self) { return checked == .verified }
+        return OriginalLocation.regularFile(URL(fileURLWithPath:file))
     }
     func verifiedImage() throws -> Data {
         guard originalAvailable else { throw CaptureFailure(message:"原图缺失，请在采集记录里找回文件") }
@@ -138,7 +139,10 @@ final class VaultSync: ObservableObject {
             if !automatic { return "仅在本机 · 自动同步已关闭" }
             if !connected { return "已存本机 · 等待连接" }
             return "已存本机 · 等待同步"
-        case .missing: return "本机原图缺失 · 记录仍保留"
+        case .missing:
+            if OriginalAudit.cached(record) == .changed { return "文件内容不同 · 原件未被覆盖" }
+            if OriginalAudit.cached(record) == .unreadable { return "文件无法读取 · 记录仍保留" }
+            return "本机原图缺失 · 记录仍保留"
         case .conflict: return "两端修改不同 · 点击查看版本"
         default: return state.label
         }

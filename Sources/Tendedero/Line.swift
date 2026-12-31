@@ -122,6 +122,10 @@ final class Line: ObservableObject {
                                             dismissAfter: savedID != nil ? 5 : 9)
             }
         } else if existing != nil { return nil }
+        if archived {
+            recordID = WebsiteCapture.shared.records.first { $0.file == url.path }?.id
+            if let recordID, items.contains(where:{ !$0.falling && $0.recordID == recordID }) { return nil }
+        }
         guard let thumb = makeThumbnail(url) else { return nil }
         var item = Pegged(url:url,thumb:thumb,recordID:recordID)
         item.flying = flying
@@ -188,10 +192,17 @@ final class Line: ObservableObject {
         }
     }
 
-    /// Photos whose file was deleted or moved away fall off by themselves.
+    /// Recover the card from its library copy if the original path moves.
+    /// Never rebind a card to unrelated bytes that reused its old filename.
     func prune() {
-        for item in items where !item.falling && !FileManager.default.fileExists(atPath: item.url.path) {
-            drop(item.id, quietly: true)
+        for item in items where !item.falling && !FileManager.default.fileExists(atPath:item.url.path) {
+            if let index = items.firstIndex(where:{ $0.id == item.id }),
+               let id = item.recordID, let row = WebsiteCapture.shared.records.first(where:{ $0.id == id }),
+               row.originalAvailable, !items.contains(where:{ !$0.falling && $0.url.path == row.file }) {
+                hitRects[item.id] = nil
+                items[index] = Pegged(url:URL(fileURLWithPath:row.file),thumb:item.thumb,recordID:id)
+                save()
+            } else { drop(item.id,quietly:true) }
         }
     }
 
@@ -199,14 +210,25 @@ final class Line: ObservableObject {
 
     func copy(_ id: UUID) {
         guard let item = items.first(where: { $0.id == id }) else { return }
-        let entry = NSPasteboardItem()
-        if !item.isRecording { entry.setString("1",forType:ShotClipboard.marker) }
-        // A recording is copied as the file, which apps paste as the video.
-        if !item.isRecording, let png = pngData(item.url) { entry.setData(png, forType: .png) }
-        entry.setString(item.url.absoluteString, forType: .fileURL)
         let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.writeObjects([entry])
+        let count = pb.changeCount
+        if !item.isRecording && ShotStorage.destinationForCopy(of:item.url) != .library {
+            guard let png = pngData(item.url), ShotClipboard.put(png,on:pb,temporary:true,ifUnchanged:count)
+            else { HighlightUI.shared.notice("复制未完成，原内容仍在收纳栏"); return }
+        } else {
+            let entry = NSPasteboardItem()
+            if !item.isRecording {
+                guard let png = pngData(item.url), entry.setData(png,forType:.png),
+                      entry.setString("1",forType:ShotClipboard.marker) else {
+                    HighlightUI.shared.notice("无法读取原图，未修改剪贴板"); return
+                }
+            }
+            guard entry.setString(item.url.absoluteString,forType:.fileURL), pb.changeCount == count else {
+                HighlightUI.shared.notice("剪贴板已变化，请重新复制"); return
+            }
+            pb.clearContents()
+            guard pb.writeObjects([entry]) else { HighlightUI.shared.notice("未能复制，请重试"); return }
+        }
 
         copiedID = id
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
@@ -375,10 +397,12 @@ final class Line: ObservableObject {
     private func restore() {
         let paths = UserDefaults.standard.stringArray(forKey: storeKey) ?? []
         let links = UserDefaults.standard.dictionary(forKey:"peggedRecordIDs") as? [String:String] ?? [:]
+        let rows = Dictionary(WebsiteCapture.shared.records.map { ($0.id,$0) },uniquingKeysWith:{ first,_ in first })
         for path in paths {
-            let record = links[path].flatMap { id in WebsiteCapture.shared.records.first { $0.id == id } }
+            let record = links[path].flatMap { rows[$0] }
             var url = URL(fileURLWithPath:path)
-            if let record, record.originalAvailable, !FileManager.default.fileExists(atPath:path) {
+            if let record, record.file != path, !OriginalLocation.matches(url,digest:record.id) {
+                guard record.originalAvailable else { continue }
                 url = URL(fileURLWithPath:record.file)
             }
             guard FileManager.default.fileExists(atPath:url.path), !ShotStorage.standard.owns(url),
@@ -396,10 +420,9 @@ final class Line: ObservableObject {
     }
 
     private func pngData(_ url: URL) -> Data? {
-        if url.pathExtension.lowercased() == "png" { return try? Data(contentsOf: url) }
-        guard let tiff = NSImage(contentsOf: url)?.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff) else { return nil }
-        return rep.representation(using: .png, properties: [:])
+        guard let bytes = try? ShotRaster.load(url), let image = try? ShotRaster.image(bytes) else { return nil }
+        if bytes.starts(with:[137,80,78,71,13,10,26,10]) { return bytes }
+        return try? ShotRaster.png(image)
     }
 }
 
