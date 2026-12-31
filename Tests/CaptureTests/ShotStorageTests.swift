@@ -117,10 +117,10 @@ import XCTest
             if !events.isEmpty { break }
             try await Task.sleep(for:.milliseconds(50))
         }
-        XCTAssertEqual(events.map { $0.path },[slow.path])
+        XCTAssertEqual(events.map { $0.resolvingSymlinksInPath().path },[slow.resolvingSymlinksInPath().path])
         try Data([0]).write(to:folder.appendingPathComponent("change.txt"))
         try await Task.sleep(for:.milliseconds(380))
-        XCTAssertEqual(events.map { $0.path },[slow.path])
+        XCTAssertEqual(events.map { $0.resolvingSymlinksInPath().path },[slow.resolvingSymlinksInPath().path])
         watcher.stop()
         let next = ScreenshotWatcher(folder:folder,anyImage:true,onNew:{ events.append($0) },onChange:{})
         next.start()
