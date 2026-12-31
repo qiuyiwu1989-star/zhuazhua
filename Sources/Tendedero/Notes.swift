@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import CryptoKit
 import SwiftUI
 import UniformTypeIdentifiers
@@ -164,15 +165,19 @@ final class Notes: ObservableObject {
     }
     func attachImageData(_ data: Data, id: String) {
         guard let image = try? ShotRaster.image(data),
-              let png = try? ShotRaster.png(image) else { message = "请选择 64 MB 以内的图片"; return }
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let type = CGImageSourceGetType(source) as String? else { message = "请选择 64 MB 以内的图片"; return }
         do {
             guard var note = records.first(where: { $0.id == id }) else { return }
-            let digest = SHA256.hash(data: png).map { String(format: "%02x", $0) }.joined()
+            // Keep original bytes for formats accepted by the capture API.
+            let supported: [UTType] = [.jpeg, .png, .gif, .webP, .tiff]
+            let bytes = try supported.contains(where: { $0.identifier == type }) ? data : ShotRaster.png(image)
+            let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
             note.markdown += "\n\n![图片](/api/zhuazhua/image/\(digest))\n"
             if let error = Self.validationError(note) { message = error; return }
             try FileManager.default.createDirectory(at: attachmentDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let local = attachmentDirectory.appendingPathComponent(digest + ".png")
-            try png.write(to: local, options: .atomic)
+            try bytes.write(to: local, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: local.path)
             edit(note)
         } catch { message = "图片保存失败，文字草稿保留" }
@@ -247,7 +252,7 @@ final class Notes: ObservableObject {
                 let local = attachmentDirectory.appendingPathComponent(digest + ".png")
                 let file = FileManager.default.fileExists(atPath: local.path) ? local : record.map { URL(fileURLWithPath: $0.file) }
                 guard let file else { throw CaptureFailure(message: "本地附件缺失，请重新插入图片") }
-                try await VaultSync.shared.syncAttachment(digest, file: file)
+                try await VaultSync.shared.syncAttachment(digest, file: file, credentialURL: credentialURL, transport: session)
             }
             let f = ISO8601DateFormatter()
             let payload: [String: Any] = ["id":note.id,"title":note.title,"markdown":note.markdown,"tags":note.tags,"sourceURL":note.sourceURL,"collectedAt":f.string(from:note.collectedAt),"modifiedAt":f.string(from:note.modifiedAt),"attachments":note.attachments,"version":note.version]
@@ -259,7 +264,12 @@ final class Notes: ObservableObject {
             let json = (try? JSONSerialization.jsonObject(with:data)) as? [String:Any]
             if (response as? HTTPURLResponse)?.statusCode == 409 { errorCode = "conflict"; throw CaptureFailure(message:"网站已有其他版本；本地草稿保留。请在网站核对，或复制为新笔记后同步") }
             guard (response as? HTTPURLResponse)?.statusCode == 200, json?["ok"] as? Bool == true,
-                  let result = json?["note"] as? [String:Any], result["id"] as? String == note.id, let version = result["version"] as? Int, version > 0 else {
+                  let result = json?["note"] as? [String:Any], result["id"] as? String == note.id, let version = result["version"] as? Int, version > 0,
+                  result["markdown"] as? String == note.markdown,
+                  result["title"] as? String == note.title,
+                  result["tags"] as? String == note.tags,
+                  result["sourceURL"] as? String == note.sourceURL,
+                  result["attachments"] as? [String] == note.attachments else {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 errorCode = status == 401 ? "unauthorized" : status == 400 ? "validation" : "unknown"
                 throw CaptureFailure(message: json?["error"] as? String ?? "同步未完成，请检查连接后重试")
