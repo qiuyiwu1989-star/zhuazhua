@@ -77,17 +77,15 @@ final class ShotStudio {
         Task { @MainActor in
             defer { capturing = false }
             do {
-                guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
-                    Self.permissionHelp()
-                    return
-                }
                 let restore = Self.hideForSelection { prepare?() }
                 var selected = false
                 defer { if !selected { restore() } }
                 // Let the menu and collection bar leave the compositor first.
                 try await Task.sleep(for:.milliseconds(125))
                 let captured = Date()
-                guard let frame = try await ShotCamera.freeze(kind,destination:target,review:annotate,excluding:excluding) else { return }
+                let capturedFrame = try await ShotCamera.freeze(kind,destination:target,review:annotate,excluding:excluding)
+                ScreenPermission.shared.record(.verified)
+                guard let frame = capturedFrame else { return }
                 selected = true
                 let source = frame.kind == .display ? front : frame.app
                 let origin = ShotOrigin(kind:frame.kind,app:ShotPreferences.trackApp ? source : nil,
@@ -106,7 +104,9 @@ final class ShotStudio {
                     }
                 }
             } catch {
-                if !CGPreflightScreenCaptureAccess() { Self.permissionHelp() }
+                let outcome = ScreenCheck.failure(error)
+                ScreenPermission.shared.record(outcome)
+                if outcome == .denied { Self.permissionHelp() }
                 else { HighlightUI.shared.notice("截图未完成 · \(error.localizedDescription)") }
             }
         }
@@ -122,9 +122,14 @@ final class ShotStudio {
         alert.messageText = "允许爪爪截取屏幕"
         alert.informativeText = "请在系统设置的「隐私与安全性 → 屏幕与系统录音」里允许爪爪。按系统提示重新打开后再截图。也可以继续使用 Mac 的系统截图快捷键。"
         alert.addButton(withTitle:"打开系统设置")
+        alert.addButton(withTitle:"开关已打开，检查当前应用")
         alert.addButton(withTitle:"暂不")
         NSApp.activate(ignoringOtherApps:true)
-        if alert.runModal() == .alertFirstButtonReturn { openPermissionSettings() }
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: openPermissionSettings()
+        case .alertSecondButtonReturn: ShotMenu.settings()
+        default: break
+        }
     }
 
     func edit(_ url:URL) {

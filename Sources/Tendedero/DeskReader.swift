@@ -244,7 +244,7 @@ struct DeskReader<Actions:View>: View {
                         HStack {
                             Button("查看大图与备注",systemImage:"arrow.up.left.and.arrow.down.right") { openImage(r) }.buttonStyle(.link)
                             Spacer()
-                            Text(VaultSync.shared.syncState(for:r).label).font(.caption).foregroundStyle(.secondary)
+                            Text(VaultSync.shared.description(for:r)).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     if !r.note.isEmpty { Text(r.note).font(.system(size:15)).lineSpacing(4).textSelection(.enabled) }

@@ -4,7 +4,7 @@ import SwiftUI
 import WebKit
 
 enum CaptureSyncState: Hashable {
-    case local, queued, syncing, retry, synced, missing
+    case local, queued, syncing, retry, synced, missing, conflict
 
     var label: String {
         switch self {
@@ -14,13 +14,14 @@ enum CaptureSyncState: Hashable {
         case .retry: "同步待重试"
         case .synced: "已同步到知行档案"
         case .missing: "原图缺失"
+        case .conflict: "两台设备的备注有不同版本"
         }
     }
 }
 
 extension CaptureRecord {
     var originalAvailable:Bool {
-        FileManager.default.fileExists(atPath:file) && !ShotStorage.standard.owns(URL(fileURLWithPath:file))
+        OriginalLocation.regularFile(URL(fileURLWithPath:file))
     }
     func verifiedImage() throws -> Data {
         guard originalAvailable else { throw CaptureFailure(message:"原图缺失，请在采集记录里找回文件") }
@@ -29,7 +30,7 @@ extension CaptureRecord {
         return bytes
     }
     var requiresSync:Bool { vaultSyncedAt == nil || vaultError != nil }
-    var readyForSync:Bool { requiresSync && originalAvailable }
+    var readyForSync:Bool { requiresSync && remoteConflict == nil && originalAvailable }
 }
 
 /// In-memory delay for automatic retries. Manual retry remains immediate.
@@ -52,6 +53,18 @@ final class VaultSync: ObservableObject {
     // The screenshot listing is public. This endpoint requires the same authorization as capture uploads.
     private static let connectionCheckURL = URL(string: "https://qiuyiwu.com/api/zhuazhua/metrics?days=7")!
     @Published var libraryStatus = "等待资料库同步"
+    @Published var checkingLibrary = false
+    @Published var lastChecked: Date?
+    @Published var libraryIssue: String?
+    @Published var changeConflicts = 0
+    @Published var downloadFailures = 0
+    @Published var remainingChanges = 0
+    @Published private(set) var deviceVerified = false
+    @Published private(set) var needsLogin = false
+    @Published private(set) var libraryVerified = false
+    private var sessionRetry = ImageRetrySchedule()
+    private var authRevision = 0
+    private(set) var automaticRevision = 0
     @Published var message = "原图保留在本地，同步后可在知行档案查看"
     @Published private(set) var busy = false
     private let preferences:UserDefaults
@@ -69,17 +82,58 @@ final class VaultSync: ObservableObject {
     }
     @Published var automatic:Bool {
         didSet {
+            guard oldValue != automatic else { return }
+            automaticRevision += 1
             preferences.set(automatic, forKey:"vaultAutomatic")
-            if automatic && self === Self.shared { Task { await LibrarySync.shared.run() } }
+            if automatic && self === Self.shared { Task { await LibrarySync.shared.run(manual:true) } }
         }
     }
-    @Published var sessionConnected = false
+    @Published private(set) var sessionConnected = false
     var hasDeviceCredential: Bool { FileManager.default.fileExists(atPath:deviceURL.path) }
-    var connected: Bool { sessionConnected || hasDeviceCredential }
+    var connected: Bool { sessionConnected || (deviceVerified && hasDeviceCredential) }
+    var connectionTitle: String {
+        if connecting { return "正在验证连接…" }
+        if sessionConnected {
+            if libraryIssue != nil && automatic { return "已登录，资料库核对未完成" }
+            return libraryVerified ? "个人库已连接" : "已登录网站，收件箱已验证"
+        }
+        if deviceVerified && hasDeviceCredential { return "仅旧收件箱已验证" }
+        if needsLogin { return "需要登录网站" }
+        return hasDeviceCredential ? "旧连接文件待验证" : "尚未验证个人库连接"
+    }
+    func didVerifyLibrary() {
+        guard sessionConnected else { return }
+        libraryVerified = true
+        needsLogin = false
+    }
+    func invalidateWebsite(_ reason:String) {
+        authRevision += 1
+        sessionConnected = false
+        libraryVerified = false
+        needsLogin = true
+        connectionMessage = reason
+        sessionRetry.failed("session")
+    }
+    func allowsAutomatic(_ revision:Int) -> Bool { automatic && revision == automaticRevision }
+    func description(for record: CaptureRecord) -> String {
+        let state = syncState(for:record)
+        switch state {
+        case .local, .retry:
+            if needsLogin { return "原图在本机 · 登录后继续同步" }
+            if state == .retry { return automatic ? "同步未完成 · 稍后自动重试" : "上次同步失败 · 自动同步已暂停" }
+            if !automatic { return "仅在本机 · 自动同步已关闭" }
+            if !connected { return "已存本机 · 等待连接" }
+            return "已存本机 · 等待同步"
+        case .missing: return "本机原图缺失 · 记录仍保留"
+        case .conflict: return "两端修改不同 · 点击查看版本"
+        default: return state.label
+        }
+    }
 
     private var validation:Task<Bool,Never>?
-    @discardableResult func connectWebsite() async -> Bool {
+    @discardableResult func connectWebsite(background: Bool = false) async -> Bool {
         if let validation { return await validation.value }
+        guard !background || sessionRetry.ready("session") else { return false }
         guard !connecting else { return sessionConnected }
         connecting = true
         let task = Task { @MainActor in await self.validateWebsite() }
@@ -88,18 +142,35 @@ final class VaultSync: ObservableObject {
         return await task.value
     }
     private func validateWebsite() async -> Bool {
+        let revision = authRevision
+        var sent = false
         do {
             let cookies = await cookieSource()
             var request = try CaptureAuthorization.request(Self.connectionCheckURL, token: nil, cookies: cookies)
             request.timeoutInterval = 15
+            sent = true
             let (data, response) = try await session.data(for: request)
+            guard revision == authRevision else { return sessionConnected }
+            if Self.authorizationRejected(response) {
+                invalidateWebsite("本机登录已过期或无权限，请在爪爪内重新登录")
+                return false
+            }
             try validateConnection(data, response)
             sessionConnected = true
-            connectionMessage = "登录成功，同步连接已验证"
+            needsLogin = false
+            sessionRetry.clear("session")
+            connectionMessage = "网站登录有效，已验证收件箱访问权限"
             return true
         } catch {
-            sessionConnected = false
-            connectionMessage = error.localizedDescription
+            guard revision == authRevision else { return sessionConnected }
+            if !sent { invalidateWebsite("请在爪爪内登录，已保留本机内容") }
+            else {
+                sessionRetry.failed("session")
+                sessionConnected = false
+                libraryVerified = false
+                needsLogin = false
+                connectionMessage = "暂时无法验证连接 · " + error.localizedDescription
+            }
             return false
         }
     }
@@ -115,20 +186,30 @@ final class VaultSync: ObservableObject {
         }
     }
 
-    func authorizedRequest(_ url: URL) async throws -> URLRequest {
-        if sessionConnected {
-            do { return try CaptureAuthorization.request(url, token:nil, cookies:await cookieSource()) }
-            catch { sessionConnected = false; connectionMessage = error.localizedDescription; throw error }
+    func authorizedRequest(_ url: URL, websiteOnly: Bool = false) async throws -> URLRequest {
+        if !websiteOnly, !sessionConnected, deviceVerified, hasDeviceCredential {
+            let token = try String(contentsOf: deviceURL, encoding:.utf8).trimmingCharacters(in:.whitespacesAndNewlines)
+            guard !token.isEmpty else { throw CaptureFailure(message:"旧连接文件为空，请重新验证") }
+            return try CaptureAuthorization.request(url,token:token,cookies:[])
         }
-        let token = (try? String(contentsOf:deviceURL,encoding:.utf8))?.trimmingCharacters(in:.whitespacesAndNewlines)
-        return try CaptureAuthorization.request(url,token:token,cookies:await cookieSource())
+        let cookies = await cookieSource()
+        do { return try CaptureAuthorization.request(url,token:nil,cookies:cookies) }
+        catch {
+            if url.host == "qiuyiwu.com" { invalidateWebsite(error.localizedDescription) }
+            throw error
+        }
     }
 
-    private func checkAuthorization(_ response: URLResponse) throws {
-        if [301,302,303,307,308,401,403].contains((response as? HTTPURLResponse)?.statusCode ?? 0) {
-            sessionConnected = false
-            throw CaptureFailure(message: "登录已过期或连接无效，请登录并连接同步；原图已保留")
-        }
+    static func authorizationRejected(_ response:URLResponse) -> Bool {
+        [301,302,303,307,308,401,403].contains((response as? HTTPURLResponse)?.statusCode ?? 0)
+    }
+    func checkAuthorization(_ response: URLResponse, request:URLRequest) throws {
+        guard Self.authorizationRejected(response) else { return }
+        if request.value(forHTTPHeaderField:"Authorization") != nil {
+            deviceVerified = false
+            connectionMessage = "旧连接已失效，请重新验证或登录网站"
+        } else { invalidateWebsite("登录已过期或无权限，请重新登录") }
+        throw CaptureFailure(message:connectionMessage)
     }
     @Published var connecting = false
     @Published var connectionMessage = ""
@@ -152,29 +233,27 @@ final class VaultSync: ObservableObject {
                 try FileManager.default.createDirectory(at: Self.tokenURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try Data(token.utf8).write(to: Self.tokenURL, options: .atomic)
                 try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Self.tokenURL.path)
-                connectionMessage = "连接验证成功。现在可开启自动同步，或手动同步待同步图片。"
+                deviceVerified = true
+                connectionMessage = "旧收件箱验证成功。登录网站后可同步整个个人库。"
             } catch { connectionMessage = "连接未完成：" + error.localizedDescription }
         }
     }
     func checkConnection() {
+        guard !connecting else { return }
+        if !hasDeviceCredential {
+            Task { await connectWebsite() }
+            return
+        }
+        connecting = true
         Task {
-            connecting = true
             defer { connecting = false }
-            let usesDeviceCredential = !sessionConnected && hasDeviceCredential
             do {
-                if usesDeviceCredential {
-                    try await verify(String(contentsOf: Self.tokenURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines))
-                } else {
-                    var request = try await authorizedRequest(Self.connectionCheckURL)
-                    request.timeoutInterval = 15
-                    let (data, response) = try await session.data(for: request)
-                    try validateConnection(data, response)
-                    sessionConnected = true
-                }
-                connectionMessage = "连接验证成功"
+                try await verify(String(contentsOf:deviceURL,encoding:.utf8).trimmingCharacters(in:.whitespacesAndNewlines))
+                deviceVerified = true
+                connectionMessage = "旧收件箱已验证。跨设备同步仍需网站登录。"
             } catch {
-                if !usesDeviceCredential { sessionConnected = false }
-                connectionMessage = "连接验证失败：" + error.localizedDescription
+                deviceVerified = false
+                connectionMessage = "旧连接验证失败 · " + error.localizedDescription
             }
         }
     }
@@ -227,20 +306,22 @@ final class VaultSync: ObservableObject {
         guard record.originalAvailable else { return .missing }
         if uploading?.id == record.id { return .syncing }
         if pending.contains(record.id) { return .queued }
+        if record.remoteConflict != nil { return .conflict }
         if record.vaultError != nil { return .retry }
         return record.vaultSyncedAt == nil ? .local : .synced
     }
 
-    func enqueue(_ ids:[String], model:WebsiteCapture, automaticRequest:Bool = false, completion:((Bool) -> Void)? = nil) {
+    func enqueue(_ ids:[String], model:WebsiteCapture, automaticRequest:Bool = false, forceRetry:Bool = false, completion:((Bool) -> Void)? = nil) {
         guard !ids.isEmpty, !automaticRequest || automatic else { return }
+        if automaticRequest && (needsLogin || (self === Self.shared && !libraryVerified)) { return }
         let requested = Set(ids)
         let eligible = Set(model.records.compactMap { record -> String? in
-            guard requested.contains(record.id), record.originalAvailable else { return nil }
-            if automaticRequest && (!record.requiresSync || !retrySchedule.ready(record.id)) { return nil }
+            guard requested.contains(record.id), record.remoteConflict == nil, record.originalAvailable else { return nil }
+            if automaticRequest && (!record.requiresSync || (!forceRetry && !retrySchedule.ready(record.id))) { return nil }
             return record.id
         })
         if !automaticRequest && eligible.count != requested.count {
-            message = "部分原图缺失，请在采集记录中找回"
+            message = "部分图片需要先找回原图或核对两端版本"
             for _ in requested.subtracting(eligible) { completion?(false) }
         }
         guard !eligible.isEmpty else { return }
@@ -264,12 +345,16 @@ final class VaultSync: ObservableObject {
             while let id = pending.first {
                 let requestedManually = manual.remove(id) != nil
                 pending.remove(id)
-                guard requestedManually || automatic else { continue }
+                guard requestedManually || (automatic && !needsLogin) else {
+                    let callbacks = completions.removeValue(forKey:id) ?? []
+                    for callback in callbacks { callback(false) }
+                    continue
+                }
                 let record = model.records.first { $0.id == id }
                 uploading = record
                 var success = false
                 if let record {
-                    success = await sync(record, model: model)
+                    success = await sync(record, model: model, automaticRequest:!requestedManually)
                     if success { retrySchedule.clear(id) } else { retrySchedule.failed(id) }
                     if let latest = model.records.first(where: { $0.id == id }) {
                         if sameMetadata(latest, record) {
@@ -283,6 +368,13 @@ final class VaultSync: ObservableObject {
                 uploading = nil
                 if !pending.contains(id) {
                     manual.remove(id)
+                    if success {
+                        // A receipt acknowledges only the version sent. The user may
+                        // have edited the row again while automatic syncing was off.
+                        success = model.records.first(where:{ $0.id == id }).map {
+                            !$0.requiresSync && $0.remoteConflict == nil && $0.originalAvailable
+                        } ?? false
+                    }
                     outcomes[id] = success
                     let callbacks = completions.removeValue(forKey: id) ?? []
                     for callback in callbacks { callback(success) }
@@ -303,8 +395,11 @@ final class VaultSync: ObservableObject {
     }
     /// Notes keep attachments outside the screenshot ledger until explicitly submitted.
     /// The server preserves any existing image metadata for this idempotent upload.
-    func syncAttachment(_ digest: String, file: URL, credentialURL: URL, transport: URLSession) async throws {
-        let bytes = try Data(contentsOf: file)
+    static func syncAttachment(_ digest:String,file:URL,request originalRequest:URLRequest,
+                               transport:URLSession,connection:VaultSync?,allowed:()->Bool) async throws {
+        guard allowed() else { throw CancellationError() }
+        guard OriginalLocation.regularFile(file) else { throw CaptureFailure(message:"本地附件不可读取") }
+        let bytes = try await Task.detached(priority:.utility) { try ShotRaster.load(file) }.value
         guard bytes.count <= 64 * 1024 * 1024,
               SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == digest else {
             throw CaptureFailure(message: "附件校验失败或超过 64 MB，已停止上传")
@@ -312,12 +407,13 @@ final class VaultSync: ObservableObject {
         let now = ISO8601DateFormatter().string(from: Date())
         let payload: [String: Any] = ["digest": digest, "image": bytes.base64EncodedString(), "name": "图片附件.png",
             "note": "", "tags": "", "ocr": "", "collectedAt": now, "modifiedAt": now, "attachmentOnly": true]
-        var request = try await CaptureAuthorization.request(URL(string: "https://qiuyiwu.com/api/zhuazhua/captures")!, credentialURL: credentialURL)
+        var request = originalRequest
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        guard allowed() else { throw CancellationError() }
         let (data, response) = try await transport.data(for: request)
-        try checkAuthorization(response)
+        try connection?.checkAuthorization(response,request:request)
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         guard (response as? HTTPURLResponse)?.statusCode == 200, json?["ok"] as? Bool == true,
               json?["digest"] as? String == digest, json?["storage"] as? String == "cos" else {
@@ -341,8 +437,10 @@ final class VaultSync: ObservableObject {
         return try JSONSerialization.data(withJSONObject:payload)
     }
 
-    private func sync(_ record: CaptureRecord, model: WebsiteCapture) async -> Bool {
+    private func sync(_ record: CaptureRecord, model: WebsiteCapture, automaticRequest:Bool = false) async -> Bool {
         let id = record.id
+        guard record.remoteConflict == nil else { return false }
+        let revision = automaticRevision
         do {
             let bytes = try await Task.detached { try record.verifiedImage() }.value
             let digest = record.id
@@ -351,19 +449,30 @@ final class VaultSync: ObservableObject {
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = body
-            message = "正在同步：" + record.name
+            if automaticRequest && (!allowsAutomatic(revision) || needsLogin) { return false }
+            guard let current = model.records.first(where:{ $0.id == id }), current.remoteConflict == nil,
+                  current.remoteStamp == record.remoteStamp else { return false }
+            message = "正在同步 · " + record.name
             let (data, response) = try await session.data(for: request)
-            try checkAuthorization(response)
+            try checkAuthorization(response,request:request)
             let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             guard let http = response as? HTTPURLResponse, http.statusCode == 200,
                   json?["ok"] as? Bool == true, json?["digest"] as? String == digest,
                   json?["storage"] as? String == "cos" else {
                 throw CaptureFailure(message: json?["error"] as? String ?? "同步未完成，请检查连接后重试")
             }
+            let stamp = json?["modifiedAt"] as? String
+            if let stamp, let fresh = try? PictureTransfer.date(stamp) {
+                if let prior = record.remoteStamp, let old = try? PictureTransfer.date(prior), fresh < old {
+                    throw CaptureFailure(message:"回执版本过旧，等待核对云端内容")
+                }
+            } else if record.remoteStamp != nil || request.value(forHTTPHeaderField:"Authorization") == nil {
+                throw CaptureFailure(message:"缺少有效的云端版本，等待核对")
+            }
             if let i = model.records.firstIndex(where: { $0.id == id }) {
                 let previous = model.records[i]
                 let unchanged = sameMetadata(previous, record)
-                model.records[i].remoteStamp = json?["modifiedAt"] as? String
+                model.records[i].remoteStamp = stamp
                 model.records[i].vaultSyncedAt = unchanged ? Date() : nil
                 model.records[i].vaultError = nil
                 do { try model.persist() } catch { model.records[i] = previous; throw error }

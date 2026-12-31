@@ -191,4 +191,57 @@ final class CaptureTests: XCTestCase {
         XCTAssertNil(model.stage(source))
         XCTAssertEqual(try Data(contentsOf: ledger), broken)
     }
+
+    func testMovedLibraryResolvesOnlyMatchingLocalOriginal() throws {
+        let (model,root,defaults) = try fixture()
+        let png = try imageData()
+        let row = try model.store(png,source:nil,name:"moved.png",origin:nil,allowAutomatic:false)
+        let moved = root.appendingPathComponent("other-computer")
+        try FileManager.default.createDirectory(at:moved,withIntermediateDirectories:true)
+        for name in ["captures.json",URL(fileURLWithPath:row.file).lastPathComponent] {
+            try FileManager.default.copyItem(at:root.appendingPathComponent(name),to:moved.appendingPathComponent(name))
+        }
+        // A backup may still be mounted at the old path.
+        let restored = WebsiteCapture(storage:moved,preferences:defaults,cookies:{[]})
+        let migrated = try XCTUnwrap(restored.records.first)
+        XCTAssertEqual(URL(fileURLWithPath:migrated.file).deletingLastPathComponent().path,moved.path)
+        XCTAssertEqual(migrated.file,migrated.source)
+        XCTAssertTrue(migrated.originalAvailable)
+        XCTAssertEqual(try migrated.verifiedImage(),png)
+        try Data([13,37]).write(to:moved.appendingPathComponent(row.id+".png"))
+        let wrong = WebsiteCapture(storage:moved,preferences:defaults,cookies:{[]})
+        XCTAssertFalse(try XCTUnwrap(wrong.records.first).originalAvailable)
+        XCTAssertFalse(wrong.records[0].readyForSync)
+        XCTAssertEqual(try row.verifiedImage(),png)
+    }
+    func testOtherWriterAndCorruptLedgerCannotBeClobbered() throws {
+        let (first,root,defaults) = try fixture()
+        let second = WebsiteCapture(storage:root,preferences:defaults,cookies:{[]})
+        let row = try first.store(imageData(),source:nil,name:"kept.png",origin:nil,allowAutomatic:false)
+        let ledger = root.appendingPathComponent("captures.json")
+        let expected = try Data(contentsOf:ledger)
+        XCTAssertThrowsError(try second.persist())
+        XCTAssertEqual(try Data(contentsOf:ledger),expected)
+        let damaged = Data("partial external update".utf8)
+        try damaged.write(to:ledger)
+        XCTAssertFalse(first.edit(row.id,note:"change",tags:""))
+        XCTAssertEqual(first.records.first?.note,"")
+        XCTAssertEqual(try Data(contentsOf:ledger),damaged)
+    }
+    func testDuplicateRestoresFileAndClearsStaleError() throws {
+        let (model,root,defaults) = try fixture()
+        let png = try imageData()
+        let row = try model.store(png,source:nil,name:"restore.png",origin:nil,allowAutomatic:false)
+        model.records[0].vaultSyncedAt = Date()
+        model.records[0].vaultError = "missing"
+        try model.persist()
+        try FileManager.default.removeItem(atPath:row.file)
+        let copy = root.appendingPathComponent("new.png")
+        try png.write(to:copy)
+        XCTAssertEqual(model.stage(copy,allowAutomatic:false),row.id)
+        let other = WebsiteCapture(storage:root,preferences:defaults,cookies:{[]})
+        XCTAssertNil(other.records.first?.vaultError)
+        XCTAssertFalse(other.records[0].requiresSync)
+        XCTAssertEqual(try other.records[0].verifiedImage(),png)
+    }
 }

@@ -243,4 +243,232 @@ import XCTest
         XCTAssertEqual(try Data(contentsOf:target),a.png)
         XCTAssertEqual(model.records.count,1)
     }
+
+    func testLegacyFileAloneIsNotAVerifiedConnection() async throws {
+        let f = try fixture()
+        let token = f.root.appendingPathComponent("fake-token")
+        try Data("old-device".utf8).write(to:token)
+        XCTAssertTrue(f.vault.hasDeviceCredential)
+        XCTAssertFalse(f.vault.connected)
+        StubProtocol.handler = { _ in (403,[:]) }
+        f.vault.checkConnection()
+        for _ in 0..<100 {
+            try await Task.sleep(for:.milliseconds(10))
+            if !f.vault.connecting { break }
+        }
+        XCTAssertFalse(f.vault.connected)
+        XCTAssertTrue(f.vault.connectionMessage.contains("失败"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath:token.path))
+    }
+
+    func testMissingOrInvalidStampNeverClearsLastKnownVersion() async throws {
+        let f = try fixture()
+        let id = f.row.id
+        let last = "2026-11-01T12:00:00Z"
+        f.model.records[0].remoteStamp = last
+        for stamp in ["", "broken"] {
+            StubProtocol.handler = { _ in
+                var receipt:[String:Any] = ["ok":true,"storage":"cos","digest":id]
+                if !stamp.isEmpty { receipt["modifiedAt"] = stamp }
+                return (200,receipt)
+            }
+            let ok = await f.vault.sync(id,model:f.model)
+            XCTAssertFalse(ok)
+            XCTAssertNil(f.model.records[0].vaultSyncedAt)
+            XCTAssertEqual(f.model.records[0].remoteStamp,last)
+        }
+    }
+
+    func testLostUploadAckReconcilesIdenticalCloudCopy() async throws {
+        let f = try fixture()
+        let p = remote(f.row.id)
+        f.model.records[0].name = p.name
+        f.model.records[0].tags = p.tags
+        f.model.records[0].note = p.note
+        f.model.records[0].ocrText = p.ocr
+        f.model.records[0].vaultError = "reply lost"
+        let count = try await PictureTransfer.receive(p,model:f.model,directory:f.root,attachment:nil,busy:{false}) {
+            XCTFail(); return f.png
+        }
+        XCTAssertEqual(count,0)
+        XCTAssertTrue(f.model.records[0].vaultSyncedAt != nil)
+        XCTAssertNil(f.model.records[0].vaultError)
+        XCTAssertFalse(f.model.records[0].readyForSync)
+        XCTAssertEqual(f.model.records[0].remoteStamp,p.modifiedAt)
+    }
+
+    func testConflictingImageIsHeldUntilExplicitChoiceAndIsUndoable() async throws {
+        let f = try fixture(automatic:true)
+        let other = remote(f.row.id,note:"云端")
+        XCTAssertTrue(f.model.edit(f.row.id,note:"本机",tags:"研究"))
+        let count = try await PictureTransfer.receive(other,model:f.model,directory:f.root,attachment:nil,busy:{false}) {
+            XCTFail(); return f.png
+        }
+        XCTAssertEqual(count,1)
+        let conflict = try XCTUnwrap(f.model.records.first)
+        XCTAssertEqual(conflict.remoteConflict,other)
+        XCTAssertEqual(f.vault.syncState(for:conflict),.conflict)
+        XCTAssertFalse(conflict.readyForSync)
+        f.vault.enqueue([conflict.id],model:f.model,automaticRequest:true)
+        XCTAssertFalse(f.vault.busy)
+        let reload = WebsiteCapture(storage:f.root,preferences:UserDefaults(suiteName: UUID().uuidString)!,cookies:{[]})
+        XCTAssertEqual(reload.records.first?.remoteConflict,other)
+        XCTAssertTrue(f.model.edit(conflict.id,note:"刚刚编辑",tags:"研究"))
+        XCTAssertFalse(f.model.resolve(conflict,useCloud:true))
+        let latest = try XCTUnwrap(f.model.records.first)
+        XCTAssertTrue(f.model.resolve(latest,useCloud:true))
+        XCTAssertEqual(f.model.records.first?.note,other.note)
+        XCTAssertNotNil(f.model.records.first?.vaultSyncedAt)
+        XCTAssertEqual(f.model.records.first?.previousMetadata?.note,latest.note)
+        f.model.restorePrevious(f.model.records[0])
+        XCTAssertEqual(f.model.records.first?.note,latest.note)
+        XCTAssertTrue(f.model.records[0].readyForSync)
+        XCTAssertEqual(f.model.records[0].remoteStamp,other.modifiedAt)
+        let body = try VaultSync.payload(f.model.records[0],image:f.png)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with:body) as? [String:String])
+        XCTAssertNil(json["previousMetadata"])
+        XCTAssertNil(json["remoteConflict"])
+        XCTAssertEqual(json["baseModified"],other.modifiedAt)
+    }
+    func testDeviceVerificationAndWebsiteAuthAreIndependent() async throws {
+        let f = try fixture()
+        let token = f.root.appendingPathComponent("fake-token")
+        try Data("fixture-device".utf8).write(to:token)
+        StubProtocol.handler = { req in
+            if req.value(forHTTPHeaderField:"Authorization") == "Bearer fixture-device" ||
+               req.value(forHTTPHeaderField:"Cookie") == "session=synthetic" { return (200,["days":7,"items":[]]) }
+            return (401,[:])
+        }
+        f.vault.checkConnection()
+        for _ in 0..<100 where f.vault.connecting { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertTrue(f.vault.connected)
+        XCTAssertFalse(f.vault.sessionConnected)
+        XCTAssertFalse(f.vault.libraryVerified)
+        let url = try XCTUnwrap(URL(string:"https://qiuyiwu.com/api/zhuazhua/library"))
+        let before = try await f.vault.authorizedRequest(url,websiteOnly:true)
+        XCTAssertNil(before.value(forHTTPHeaderField:"Authorization"))
+        let success = await f.vault.connectWebsite()
+        XCTAssertTrue(success)
+        XCTAssertTrue(f.vault.sessionConnected)
+        let session = try await f.vault.authorizedRequest(url)
+        XCTAssertNil(session.value(forHTTPHeaderField:"Authorization"))
+        XCTAssertEqual(session.value(forHTTPHeaderField:"Cookie"),"session=synthetic")
+        XCTAssertFalse(f.vault.libraryVerified)
+        f.vault.didVerifyLibrary()
+        XCTAssertTrue(f.vault.libraryVerified)
+        f.vault.invalidateWebsite("expired")
+        XCTAssertTrue(f.vault.needsLogin)
+        XCTAssertFalse(f.vault.libraryVerified)
+        XCTAssertTrue(f.vault.description(for:f.row).contains("登录"))
+    }
+    func testChangingAutoSyncWhilePreparingRequestDoesNotUpload() async throws {
+        let f = try fixture(automatic:true)
+        var count = 0
+        StubProtocol.handler = { _ in count += 1; return (500,[:]) }
+        let prefs = UserDefaults(suiteName: UUID().uuidString)!
+        prefs.set(true,forKey:"vaultAutomatic")
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubProtocol.self]
+        let session = URLSession(configuration:config)
+        defer { session.invalidateAndCancel() }
+        let cookie = HTTPCookie(properties:[.domain:"qiuyiwu.com",.path:"/",.name:"session",.value:"synthetic"])!
+        var inProgress = false
+        let vault = VaultSync(preferences:prefs,session:session,deviceURL:f.root.appendingPathComponent("fake-device"),cookies:{
+            inProgress = true
+            try? await Task.sleep(for:.milliseconds(100))
+            return [cookie]
+        })
+        vault.enqueue([f.row.id],model:f.model,automaticRequest:true)
+        for _ in 0..<100 where !inProgress { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertTrue(inProgress)
+        vault.automatic = false
+        try await done(vault)
+        XCTAssertEqual(count,0)
+        XCTAssertNil(f.model.records.first?.vaultError)
+        XCTAssertNil(f.model.records.first?.vaultSyncedAt)
+    }
+
+    func testPictureDraftRebasesOnlyUntouchedFieldsAndFlagsOverlaps() throws {
+        var row = try fixture().row
+        row.note = "初稿"
+        row.tags = "纸张"
+        var draft = PictureDraft(row)
+        XCTAssertFalse(draft.dirty)
+        draft.note = "本机"
+        XCTAssertTrue(draft.dirty)
+        row.tags = "胶片"
+        XCTAssertFalse(draft.stale(row))
+        XCTAssertEqual(draft.rebased(row).tags,"胶片")
+        XCTAssertEqual(draft.rebased(row).note,"本机")
+        row.note = "另一台"
+        XCTAssertTrue(draft.stale(row))
+        let chosen = draft.rebased(row)
+        XCTAssertFalse(chosen.stale(row))
+        XCTAssertTrue(chosen.dirty)
+        row.note = "本机"
+        XCTAssertFalse(draft.stale(row))
+        XCTAssertFalse(draft.rebased(row).dirty)
+    }
+
+    func testHistoryFiltersAndRecoveryLinksDoNotHideOtherRecords() throws {
+        let f = try fixture()
+        let states:[CaptureSyncState] = [.local,.queued,.syncing,.retry,.missing,.conflict,.synced]
+        for state in states {
+            let matching = CaptureFilter.allCases.filter { $0 != .all && $0.includes(state,workspaceRetry:false) }
+            XCTAssertEqual(matching.count,1)
+            XCTAssertTrue(CaptureFilter.all.includes(state,workspaceRetry:false))
+        }
+        f.model.recordSearch = "之前的搜索"
+        f.model.showRecords(.missing,first:f.row.id)
+        XCTAssertEqual(f.model.selection,f.row.id)
+        XCTAssertEqual(f.model.page,0)
+        XCTAssertEqual(f.model.recordFilter,.missing)
+        XCTAssertEqual(f.model.recordSearch,"")
+        XCTAssertEqual(f.model.records.count,1)
+    }
+
+    func testSearchOnlyMatchesExactContentAndChecksAgainBeforeRestore() throws {
+        let f = try fixture()
+        let fm = FileManager.default
+        let folder = f.root.appendingPathComponent("backup")
+        let nested = folder.appendingPathComponent("renamed")
+        try fm.createDirectory(at:nested,withIntermediateDirectories:true)
+        try fm.removeItem(atPath:f.row.file)
+        try Data([1,2,3]).write(to:folder.appendingPathComponent(f.row.id + ".png"))
+        let candidate = nested.appendingPathComponent("new name.jpg")
+        try f.png.write(to:candidate)
+        let result = try OriginalRecovery.scan(folder,wanted:[f.row.id])
+        XCTAssertEqual(result.matches.count,1)
+        let confirmed = try XCTUnwrap(result.matches[f.row.id])
+        XCTAssertEqual(confirmed.lastPathComponent,candidate.lastPathComponent)
+        XCTAssertFalse(f.row.originalAvailable)
+        try Data([1]).write(to:candidate)
+        XCTAssertThrowsError(try f.model.repair(f.row.id,from:confirmed))
+        XCTAssertFalse(f.row.originalAvailable)
+        try f.png.write(to:candidate)
+        try f.model.repair(f.row.id,from:confirmed)
+        XCTAssertEqual(try f.row.verifiedImage(),f.png)
+        XCTAssertEqual(try Data(contentsOf:candidate),f.png)
+        XCTAssertEqual(f.model.records.count,1)
+    }
+
+    func testBackupScanSkipsPrivateHiddenSymlinksAndHonorsLimit() throws {
+        let f = try fixture()
+        let fm = FileManager.default
+        let folder = f.root.appendingPathComponent("backup")
+        let hidden = folder.appendingPathComponent(".hidden")
+        let personal = folder.appendingPathComponent("ShotStudio.noindex/Layers")
+        for path in [hidden,personal] {
+            try fm.createDirectory(at:path,withIntermediateDirectories:true)
+            try f.png.write(to:path.appendingPathComponent("example.png"))
+        }
+        let alias = folder.appendingPathComponent("alias.png")
+        try fm.createSymbolicLink(at:alias,withDestinationURL:URL(fileURLWithPath:f.row.file))
+        XCTAssertThrowsError(try OriginalRecovery.scan(personal,wanted:[f.row.id]))
+        XCTAssertTrue(try OriginalRecovery.scan(folder,wanted:[f.row.id]).matches.isEmpty)
+        XCTAssertTrue(try OriginalRecovery.scan(folder,wanted:[f.row.id],maxEntries:0).limited)
+        try fm.removeItem(atPath:f.row.file)
+        XCTAssertThrowsError(try f.model.repair(f.row.id,from:personal.appendingPathComponent("example.png")))
+        XCTAssertFalse(f.row.originalAvailable)
+    }
 }

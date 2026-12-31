@@ -77,7 +77,6 @@ struct ShotSettings:View {
     @AppStorage(ShotPreferences.reviewKey) private var review = false
     @AppStorage(ShotPreferences.systemCopyKey) private var systemCopy = false
     @AppStorage(ShotPreferences.appKey) private var source = true
-    @State private var screenAccess: Bool?
     @ObservedObject private var shortcuts = CaptureShortcuts.shared
     @ObservedObject private var pins = ShotPins.shared
     var body:some View {
@@ -94,21 +93,7 @@ struct ShotSettings:View {
                 }
                 Text("框选时按空格切换窗口，按 Esc 或点右键取消。整屏截图取鼠标所在的屏幕。")
                     .font(.callout).foregroundStyle(.secondary)
-                HStack {
-                    if let screenAccess {
-                        Label(screenAccess ? "已允许爪爪截取屏幕" : "爪爪尚未获得截屏权限",
-                              systemImage: screenAccess ? "checkmark.circle.fill" : "lock")
-                            .foregroundStyle(screenAccess ? Color.green : Color.orange)
-                    } else {
-                        Text("正在检查截屏权限…")
-                    }
-                    Spacer()
-                    Button("查看系统权限…",action:ShotStudio.openPermissionSettings)
-                }
-                if screenAccess == false {
-                    Text("点「区域截图」发起首次授权。若之前拒绝过，请在系统设置中允许爪爪录制屏幕，然后按提示重新打开。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
+                ScreenPermissionRow()
             }
             Section("截图后") {
                 Picker("默认保存方式",selection:$destination) {
@@ -147,9 +132,5 @@ struct ShotSettings:View {
                 Button("查看采集设置") { WebsiteCapture.shared.page = 4 }
             }
         }.formStyle(.grouped)
-        .onAppear { screenAccess = CGPreflightScreenCaptureAccess() }
-        .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in
-            screenAccess = CGPreflightScreenCaptureAccess()
-        }
     }
 }

@@ -59,7 +59,7 @@ final class CaptureLoginModel: NSObject, ObservableObject, WKNavigationDelegate,
     func connect() async {
         let connected = await VaultSync.shared.connectWebsite()
         message = VaultSync.shared.connectionMessage
-        if connected { await LibrarySync.shared.run() }
+        if connected { await LibrarySync.shared.run(manual:true) }
     }
     func openBrowser() { NSWorkspace.shared.open(Self.loginURL) }
 }
@@ -89,8 +89,9 @@ struct CaptureLoginView: View {
             Divider()
             if vault.sessionConnected {
                 VStack(spacing: 16) {
-                    Image(systemName: "checkmark.icloud.fill").font(.system(size: 48)).foregroundStyle(.green)
-                    Text("已登录，同步连接正常").font(.title2)
+                    Image(systemName: vault.libraryVerified && vault.libraryIssue == nil ? "checkmark.icloud.fill" : "person.crop.circle.badge.checkmark")
+                        .font(.system(size: 48)).foregroundStyle(vault.libraryIssue == nil ? Color.green : Color.orange)
+                    Text(vault.connectionTitle).font(.title2)
                     Text("待同步 \(capture.records.filter { $0.readyForSync }.count) 张 · 已同步 \(capture.records.filter { !$0.requiresSync && $0.originalAvailable }.count) 张")
                     Toggle("同步已有及新增图片、非空笔记、划线、批注和主题", isOn: $vault.automatic).fixedSize()
                     if vault.automatic { Text(vault.libraryStatus) }
@@ -113,9 +114,10 @@ struct CaptureLoginView: View {
                 Text(vault.sessionConnected ? "网站会话已验证" : "仅此窗口的登录会话可用于爪爪同步").font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 Spacer()
                 if vault.sessionConnected {
-                    Button(vault.busy ? "正在同步…" : "同步所有待同步图片") {
-                        vault.enqueue(capture.records.filter { $0.readyForSync }.map(\.id), model: capture)
-                    }.disabled(vault.busy)
+                    Button("查看同步状态") {
+                        CaptureSettings.shared.closeLogin()
+                        CaptureSettings.shared.showSync()
+                    }
                 } else {
                     Button(vault.connecting ? "正在验证…" : "登录完成，连接同步") {
                         Task { await model.connect() }

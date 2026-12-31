@@ -1,4 +1,5 @@
 import AppKit
+import ScreenCaptureKit
 import XCTest
 @testable import Tendedero
 
@@ -171,5 +172,18 @@ import XCTest
         try FileManager.default.createSymbolicLink(at:inside,withDestinationURL:external)
         XCTAssertTrue(storage.owns(inside))
         XCTAssertFalse(storage.owns(external))
+    }
+
+    func testScreenCheckSeparatesPreflightServiceAndActualDenial() {
+        XCTAssertEqual(ScreenCheck.preflight(false),.unconfirmed)
+        XCTAssertFalse(ScreenCheck.preflight(false) == .denied)
+        XCTAssertTrue(ScreenCheck.preflight(true).ready)
+        XCTAssertEqual(ScreenCheck.service(displayCount:1),.verified)
+        XCTAssertFalse(ScreenCheck.service(displayCount:0).ready)
+        let declined = NSError(domain:SCStreamErrorDomain,code:SCStreamError.Code.userDeclined.rawValue)
+        XCTAssertEqual(ScreenCheck.failure(declined),.denied)
+        let unrelated = NSError(domain:"test",code:declined.code)
+        XCTAssertFalse(ScreenCheck.failure(unrelated) == .denied)
+        XCTAssertFalse(ScreenCheck.failure(NSError(domain:SCStreamErrorDomain,code:-3802)) == .denied)
     }
 }

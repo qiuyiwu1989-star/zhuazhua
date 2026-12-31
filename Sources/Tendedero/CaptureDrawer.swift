@@ -115,9 +115,14 @@ struct CaptureDrawerView: View {
                         LazyVStack(spacing: 16) {
                         ForEach(Array(matches.enumerated()).filter { $0.offset % 4 == column }.map(\.element)) { record in
                             VStack(alignment: .leading, spacing: 6) {
-                                if let image = NSImage(contentsOfFile: record.file) {
-                                    Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: .infinity)
+                                if record.originalAvailable {
+                                    DeskImage(path:record.file,pixels:680).frame(maxWidth:.infinity)
                                         .contentShape(Rectangle()).onTapGesture { preview = record }
+                                } else {
+                                    Button { preview = record } label: {
+                                        Label("原图缺失 · 查看记录",systemImage:"questionmark.folder")
+                                            .frame(maxWidth:.infinity,minHeight:100)
+                                    }.buttonStyle(.plain)
                                 }
                                 if organizing {
                                 Toggle(isOn: Binding(get: { selected.contains(record.id) }, set: { on in
@@ -132,33 +137,20 @@ struct CaptureDrawerView: View {
                                 if !record.tags.isEmpty { Text(record.tags).font(.caption).foregroundStyle(.teal).lineLimit(2) }
                                 Text("收集：" + record.created.formatted(date: .abbreviated, time: .shortened)).font(.caption2).foregroundStyle(.secondary)
                                 if let last = record.organizedAt?.last { Text("整理：" + last.formatted(date: .abbreviated, time: .shortened)).font(.caption2).foregroundStyle(.secondary) }
-                                Text(record.vaultError != nil ? "同步待重试" : (record.vaultSyncedAt != nil ? "已同步到知行档案" : "仅在本地")).font(.caption2).foregroundStyle(.secondary)
+                                Text(vault.description(for:record)).font(.caption2).foregroundStyle(.secondary)
                                 Text(model.ocrStatus(record)).font(.caption2).foregroundStyle(.secondary)
                                 if let excerpt = record.searchExcerpt(query) { Text(excerpt).font(.caption).lineLimit(2).help(excerpt) }
                                 }
                             }
                             .padding(organizing ? 10 : 0).background(selected.contains(record.id) ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
                             .contextMenu {
-                                Button("标注副本…",systemImage:"pencil.tip") { ShotStudio.shared.edit(URL(fileURLWithPath:record.file)) }
-                                Button("贴到桌面",systemImage:"pin") { ShotPins.shared.pin(URL(fileURLWithPath:record.file)) }
-                                Divider()
-                                Button {
-                                    NSWorkspace.shared.open(URL(fileURLWithPath: record.file))
-                                } label: { Label("打开原图", systemImage: "arrow.up.right.square") }
-                                .disabled(!FileManager.default.fileExists(atPath: record.file))
-                                Button {
-                                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: record.file)])
-                                } label: { Label("在 Finder 中显示", systemImage: "folder") }
-                                .disabled(!FileManager.default.fileExists(atPath: record.file))
-                                Divider()
-                                Button(record.vaultSyncedAt == nil ? "同步到知行档案" : "重新同步到知行档案") { vault.enqueue([record.id], model: model) }
-                                if let error = record.vaultError { Text("同步失败：" + error) }
-                                Button("重新识别文字") { model.recognize(record.id) }
-                                    .disabled(model.recognizing.contains(record.id))
-                                Button("查看与编辑备注") { preview = record }
-                                Button("复制图片") {
-                                    if let data = try? ShotRaster.load(URL(fileURLWithPath:record.file)), let png = try? ShotRaster.png(ShotRaster.image(data)) { ShotClipboard.put(png) }
+                                LibraryPictureMenu(record:record)
+                                if record.originalAvailable {
+                                    Button("打开原图") { NSWorkspace.shared.open(URL(fileURLWithPath:record.file)) }
+                                    Button("重新识别文字") { model.recognize(record.id) }
+                                        .disabled(model.recognizing.contains(record.id) || record.remoteConflict != nil)
                                 }
+                                Button("查看与编辑备注") { preview = record }
                             }
                         }
                         }.frame(maxWidth: .infinity)
@@ -197,19 +189,15 @@ struct CaptureDetail: View {
     @State var recordID: String
     let ids: [String]
     let close: () -> Void
-    @State private var note = ""
-    @State private var tags = ""
-    @State private var result = ""
+    @ObservedObject private var vault = VaultSync.shared
     @FocusState private var editing: Bool
     @FocusState private var browsing: Bool
     private var record: CaptureRecord? { model.records.first { $0.id == recordID } }
-    private var dirty: Bool { record.map { $0.note != note || $0.tags != tags } ?? false }
-    private var locked: Bool { record?.state == "正在上传" }
+    private var dirty: Bool { model.pictureDrafts[recordID] != nil }
     private var index: Int { ids.firstIndex(of: recordID) ?? 0 }
-    private func load() { note = record?.note ?? ""; tags = record?.tags ?? ""; result = "" }
     private func move(_ offset: Int) {
         guard !dirty, ids.indices.contains(index + offset) else { return }
-        recordID = ids[index + offset]; load()
+        recordID = ids[index + offset]
     }
     var body: some View {
         VStack(spacing: 12) {
@@ -232,42 +220,28 @@ struct CaptureDetail: View {
                         Button("贴图",systemImage:"pin") { ShotPins.shared.pin(URL(fileURLWithPath:record.file)) }
                     }
                 }
-                if let image = NSImage(contentsOfFile: record.file) {
-                    Image(nsImage: image).resizable().scaledToFit().frame(maxHeight: .infinity)
+                if record.originalAvailable {
+                    DeskImage(path:record.file,pixels:2200).frame(maxHeight:.infinity)
                 } else {
                     ContentUnavailableView {
                         Label("原图缺失",systemImage:"questionmark.folder")
                     } description: {
                         Text("记录和已有的文字仍保留。可从备份选择完全一致的文件恢复。")
-                    } actions: { Button("找回原图…") { model.locate(record.id) } }
-                }
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading) {
-                        Text("备注")
-                        TextEditor(text: $note).focused($editing).frame(height: 72).disabled(locked)
-                        TextField("标签，用逗号分隔", text: $tags).focused($editing).disabled(locked)
-                        HStack {
-                            Button("保存备注与标签") {
-                                let savedOK = model.edit(recordID, note: note, tags: CaptureTags.merge("", tags))
-                                if let saved = model.records.first(where: { $0.id == recordID }) { tags = saved.tags }
-                                result = savedOK ? "已保存到本地" : model.message
-                            }.disabled(!dirty || locked)
-                            Button("取消修改") { load() }.disabled(!dirty)
-                            Text(dirty ? "请保存或取消后再翻图" : result).font(.caption)
-                        }
                     }
-                    VStack(alignment: .leading) {
-                        Text(model.ocrStatus(record)).font(.caption)
-                        ScrollView { Text(record.ocrText ?? "").textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(height: 120)
-                    }.frame(maxWidth: .infinity)
                 }
-                if locked { Text("此记录正在保存到工作区，请稍后再修改。").font(.caption) }
+                PictureActions(record:record,model:model,vault:vault,dirty:dirty).id(recordID)
+                HStack(alignment:.top, spacing:18) {
+                    PictureEditor(record:record,model:model,draft:$model.pictureDrafts[recordID],focused:$editing)
+                        .frame(maxWidth:.infinity)
+                    PictureText(record:record,model:model).frame(maxWidth:.infinity)
+                }.id(recordID)
+                if dirty { Text("保存或取消修改后可继续翻图。").font(.caption) }
             }
         }
         .padding(16).frame(minWidth: 660, idealWidth: 900, minHeight: 480, idealHeight: 680)
         .focusable()
         .focused($browsing)
-        .onAppear { load(); browsing = true }
+        .onAppear { browsing = true }
         .interactiveDismissDisabled(dirty)
         .onKeyPress(.leftArrow) { guard !editing else { return .ignored }; move(-1); return .handled }
         .onKeyPress(.rightArrow) { guard !editing else { return .ignored }; move(1); return .handled }

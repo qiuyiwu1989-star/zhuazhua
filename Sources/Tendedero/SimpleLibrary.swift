@@ -189,6 +189,7 @@ struct SimpleLibrary: View {
                 Button("图片墙…") { CaptureWaterfall.shared.show() }
                 Divider()
                 Button("划词设置…") { CaptureSettings.shared.show(); pictures.page = 3 }
+                Button("同步与存储…",systemImage:"icloud") { CaptureSettings.shared.showSync() }
                 Button("设置…") { CaptureSettings.shared.show() }
             } label: {
                 Image(systemName:"ellipsis.circle").font(.system(size:18)).frame(width:26,height:30)
@@ -329,7 +330,7 @@ private struct SimpleRow: View {
     }
 }
 
-private struct LibraryPictureMenu:View {
+struct LibraryPictureMenu:View {
     let record:CaptureRecord
     @ObservedObject private var vault = VaultSync.shared
     var body:some View {
@@ -347,7 +348,7 @@ private struct LibraryPictureMenu:View {
             }
             Button("在访达中显示",systemImage:"folder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
             Divider()
-            Button(state.label) { CaptureSettings.shared.show(collection:true,recordID:record.id) }
+            Button(vault.description(for:record)) { CaptureSettings.shared.show(collection:true,recordID:record.id) }
             if state == .retry || state == .local {
                 Button("同步到知行档案",systemImage:"icloud.and.arrow.up") {
                     if vault.connected { vault.enqueue([record.id],model:WebsiteCapture.shared) }

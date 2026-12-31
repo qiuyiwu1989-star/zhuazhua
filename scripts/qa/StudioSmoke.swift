@@ -50,9 +50,58 @@ struct StudioSmoke {
         view.cacheDisplay(in:view.bounds,to:bitmap)
         let base = URL(fileURLWithPath:ProcessInfo.processInfo.environment["QA_SCREENSHOTS"]!)
         guard let image = bitmap.cgImage, let ctx = ShotDrawing.context(width:Int(view.bounds.width),height:Int(view.bounds.height)) else { throw ShotRaster.invalid }
+        let isDark = view.effectiveAppearance.bestMatch(from:[.darkAqua,.aqua]) == .darkAqua
+        ctx.setFillColor(CGColor(gray:isDark ? 0.16 : 0.96,alpha:1))
+        ctx.fill(view.bounds)
         ctx.draw(image,in:view.bounds)
         try ShotRaster.png(ctx.makeImage()!).write(to:base.appendingPathComponent(name+".png"))
         try check(image.width > 0 && image.height > 0,"render "+name)
+    }
+    static func libraryPreviews(_ card:CaptureRecord) async throws {
+        let model = WebsiteCapture.shared
+        var local = card
+        local.name = "观察，记录，再创造.png"
+        local.note = "用三种颜色记录观察、标注和同步。"
+        local.tags = "观察, 设计"
+        local.ocrText = "观察，记录，再创造。"
+        local.remoteConflict = RemoteLibrary.Picture(digest:card.id,name:local.name,note:"用图片和文字建立新的联系。",
+                tags:"学习, 设计",ocr:local.ocrText!,collectedAt:"2026-01-01T02:00:00Z",
+                modifiedAt:"2026-01-02T04:00:00Z",mime:"image/png")
+        var missing = CaptureRecord(id:String(repeating:"0",count:64),source:"",file:card.file + ".missing",
+                                    name:"旧图.png",created:Date())
+        missing.state = "待重试"
+        model.records = [local,missing]
+        model.page = 1
+        let window = NSWindow(contentRect:NSRect(x:50,y:100,width:900,height:580),styleMask:[.titled,.closable],
+                              backing:.buffered,defer:false)
+        window.isReleasedWhenClosed = false
+        let settings = NSHostingView(rootView:CaptureSettingsView(model:model))
+        settings.sizingOptions = []
+        window.appearance = NSAppearance(named:.darkAqua)
+        window.contentView = settings
+        window.orderFrontRegardless()
+        try await Task.sleep(for:.milliseconds(350))
+        try preview(settings,"sync")
+        model.showRecords(.all,first:card.id)
+        try await Task.sleep(for:.milliseconds(300))
+        try preview(settings,"history")
+        try check(model.selection == local.id,"history selects requested row")
+        model.showRecords(.missing,first:missing.id)
+        try await Task.sleep(for:.milliseconds(200))
+        try check(model.selection == missing.id,"filtered history selects missing original")
+        try preview(settings,"missing")
+        window.appearance = NSAppearance(named:.aqua)
+        let compare = NSHostingView(rootView:PictureComparison(record:local,model:model,vault:.shared))
+        window.contentView = compare
+        try await Task.sleep(for:.milliseconds(150))
+        try preview(compare,"compare")
+        let lookup = NSHostingView(rootView:OriginalRecoveryView(model:model))
+        window.contentView = lookup
+        window.setContentSize(CGSize(width:540,height:390))
+        try await Task.sleep(for:.milliseconds(120))
+        try preview(lookup,"recovery")
+        try check(model.records == [local,missing],"browsing versions and recovery changes nothing")
+        window.close()
     }
     static func surface(_ view:NSView) -> ShotSurface? {
         if let surface = view as? ShotSurface { return surface }
@@ -162,6 +211,7 @@ struct StudioSmoke {
         try preview(homeView,"home-small")
         homeWindow.close()
         try check(WebsiteCapture.shared.records.count == 1 && WebsiteCapture.shared.records.first?.id == card.id,"no unintended homepage imports")
+        try await libraryPreviews(card)
         WebsiteCapture.shared.records = []
         try WebsiteCapture.shared.persist()
         let s = NSWindow(contentRect:CGRect(x:190,y:120,width:695,height:610),styleMask:[.titled,.closable],backing:.buffered,defer:false)

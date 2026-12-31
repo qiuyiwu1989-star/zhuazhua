@@ -19,6 +19,8 @@ struct TextNote: Codable, Identifiable, Equatable {
     var wantsSync = false
     var syncedAt: Date?
     var error: String?
+    var remoteConflict: RemoteLibrary.Memo?
+    var needsUpload: Bool { deletedAt == nil && syncedAt == nil && !markdown.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }
 }
 
 @MainActor
@@ -32,10 +34,15 @@ final class Notes: ObservableObject {
     @Published var showingTrash = false
     private var readable = true
     private var window: NSWindow?
-    private let ledger: URL
-    private var attachmentDirectory: URL { ledger.deletingLastPathComponent().appendingPathComponent("note-attachments", isDirectory: true) }
+    private let ledger: LocalLedger
+    @Published private(set) var unsavedChanges = false
+    var syncReadable: Bool { readable && !unsavedChanges }
+    private var attachmentDirectory: URL { ledger.url.deletingLastPathComponent().appendingPathComponent("note-attachments", isDirectory: true) }
     static func localAttachment(_ digest: String) -> URL { WebsiteCapture.directory.appendingPathComponent("note-attachments", isDirectory: true).appendingPathComponent(digest + ".png") }
-    private let credentialURL: URL
+    private let credentialURL: URL?
+    private let connection: VaultSync?
+    private var automaticQueue:[String:Int] = [:]
+    private var retrySchedule = ImageRetrySchedule()
     private let telemetryEnabled: Bool
     private var pending = Set<String>()
     private var session: URLSession = {
@@ -44,15 +51,17 @@ final class Notes: ObservableObject {
         c.httpCookieStorage = nil
         return URLSession(configuration: c, delegate: CaptureRedirects(), delegateQueue: nil)
     }()
-    init(directory: URL = WebsiteCapture.directory, credentialURL: URL? = nil, session: URLSession? = nil, telemetryEnabled: Bool = true) {
+    init(directory: URL = WebsiteCapture.directory, credentialURL: URL? = nil, session: URLSession? = nil, telemetryEnabled: Bool = true, vault:VaultSync? = nil) {
         self.telemetryEnabled = telemetryEnabled
-        self.credentialURL = credentialURL ?? VaultSync.tokenURL
+        self.credentialURL = credentialURL
+        self.connection = vault ?? (directory == WebsiteCapture.directory && credentialURL == nil ? VaultSync.shared : nil)
         if let session { self.session = session }
-        ledger = directory.appendingPathComponent("notes.json")
-        if FileManager.default.fileExists(atPath: ledger.path) {
-            do { records = try JSONDecoder().decode([TextNote].self, from: Data(contentsOf: ledger)) }
-            catch { readable = false; message = "笔记记录读取失败，已停止写入以保护原文件" }
-        }
+        ledger = LocalLedger(directory.appendingPathComponent("notes.json"))
+        do {
+            let saved = try ledger.load([TextNote].self) ?? []
+            guard Set(saved.map(\.id)).count == saved.count else { throw CocoaError(.fileReadCorruptFile) }
+            records = saved
+        } catch { readable = false; message = "笔记记录读取失败，已停止写入以保护原文件" }
         var changed = false
         for i in records.indices where records[i].title.isEmpty && !records[i].markdown.isEmpty {
             records[i].title = Self.suggestTitle(records[i].markdown)
@@ -74,26 +83,75 @@ final class Notes: ObservableObject {
     @discardableResult func persist() -> Bool {
         guard readable else { return false }
         do {
-            try FileManager.default.createDirectory(at: ledger.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(records).write(to: ledger, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: ledger.path)
+            try ledger.save(records)
+            if unsavedChanges { unsavedChanges = false }
             return true
-        } catch { message = "本地保存失败：" + error.localizedDescription; return false }
+        } catch {
+            unsavedChanges = true
+            message = "本地保存失败，当前编辑仅在窗口内。" + error.localizedDescription
+            return false
+        }
+    }
+    /// A failed external write must leave an escape route without replacing the live library.
+    func exportDrafts(to url:URL) throws {
+        guard !FileManager.default.fileExists(atPath:url.path) else {
+            throw CaptureFailure(message:"请选择新的文件名，已有文件不会被替换")
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted,.sortedKeys,.withoutEscapingSlashes]
+        try ShotStorage.create(encoder.encode(records),at:url)
+    }
+    @discardableResult
+    func rescueDrafts() -> Bool {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "爪爪笔记副本-" + String(UUID().uuidString.prefix(6)) + ".json"
+        panel.allowedContentTypes = [.json]
+        panel.message = "保留当前全部笔记、标签和附件引用。图片文件仍在原资料库中。"
+        guard panel.runModal() == .OK, let url = panel.url else { return false }
+        do {
+            try exportDrafts(to:url)
+            message = "笔记副本已导出。原资料库未更新，请重新打开后核对。"
+            return true
+        } catch { message = "副本未保存。" + error.localizedDescription; return false }
+    }
+    func mayQuit() -> Bool {
+        guard unsavedChanges, !persist() else { return true }
+        let alert = NSAlert()
+        alert.messageText = "本机笔记仍未保存"
+        alert.informativeText = message + " 可先导出当前笔记副本。"
+        alert.addButton(withTitle:"继续编辑")
+        alert.addButton(withTitle:"导出副本并退出…")
+        let discard = alert.addButton(withTitle:"放弃未保存的更改")
+        discard.hasDestructiveAction = true
+        NSApp.activate(ignoringOtherApps:true)
+        switch alert.runModal() {
+        case .alertSecondButtonReturn: return rescueDrafts()
+        case .alertThirdButtonReturn: return true
+        default: show(); return false
+        }
     }
     func create(_ text: String = "", title: String = "") {
-        guard readable, text.utf8.count <= 1024 * 1024 else { message = "文字不能超过 1 MB"; return }
+        guard readable else { show(); return }
+        guard text.utf8.count <= 1024 * 1024 else { message = "文字不能超过 1 MB"; show(); return }
         var n = TextNote(); n.markdown = text; n.title = title.isEmpty ? Self.suggestTitle(text) : title; n.automaticTitle = title.isEmpty
         n.attachments = Self.attachmentDigests(text)
         if let error = Self.validationError(n) { message = error; show(); return }
+        showingTrash = false; search = ""
         records.insert(n, at: 0); selected = n.id
         _ = persist(); show(); recordEvent("note_editor_opened")
     }
-    func setTrashed(_ id: String, trashed: Bool) {
-        guard !busy, let i = records.firstIndex(where: { $0.id == id }) else { return }
+    @discardableResult
+    func setTrashed(_ id: String, trashed: Bool, fromCloud: Bool = false) -> Bool {
+        guard readable, !busy, let i = records.firstIndex(where: { $0.id == id }) else { return false }
+        let before = records[i]
         records[i].deletedAt = trashed ? Date() : nil
         records[i].wantsSync = false
+        guard persist() else { records[i] = before; return false }
         pending.remove(id)
-        if persist() { if !trashed && self === Self.shared { LibrarySync.shared.mark("trash:"+id) }; selected = nil; message = trashed ? "已移入回收站，可恢复" : "笔记已恢复" }
+        if !trashed && !fromCloud && self === Self.shared { LibrarySync.shared.mark("trash:"+id) }
+        if selected == id { selected = nil }
+        if !fromCloud { message = trashed ? "已移入回收站，可恢复" : "笔记已恢复" }
+        return true
     }
     static func clipboardSource(_ board: NSPasteboard) -> String {
         // Only trust explicit clipboard metadata, never the current foreground tab.
@@ -110,9 +168,16 @@ final class Notes: ObservableObject {
         var note = original
         note.id = UUID().uuidString.lowercased(); note.collectedAt = Date(); note.modifiedAt = Date()
         note.version = 0; note.syncedAt = nil; note.wantsSync = false; note.error = nil
+        note.deletedAt = nil; note.remoteConflict = nil
+        showingTrash = false; search = ""
         records.insert(note, at: 0); selected = note.id; _ = persist()
     }
-    func show() {
+    func show(id:String? = nil) {
+        if let id, let note = records.first(where:{ $0.id == id }) {
+            search = ""
+            showingTrash = note.deletedAt != nil
+            selected = id
+        }
         if window == nil {
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1060, height: 700), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
             w.title = "爪爪 · 图文笔记"; w.minSize = NSSize(width: 800, height: 500)
@@ -122,7 +187,7 @@ final class Notes: ObservableObject {
         NSApp.activate(ignoringOtherApps: true); window?.makeKeyAndOrderFront(nil)
     }
     func edit(_ value: TextNote) {
-        guard let i = records.firstIndex(where: { $0.id == value.id }) else { return }
+        guard let i = records.firstIndex(where: { $0.id == value.id }), records[i].deletedAt == nil else { return }
         var n = value; n.version = records[i].version; n.modifiedAt = Date(); n.syncedAt = nil; n.error = nil; n.wantsSync = false
         if value.title != records[i].title { n.automaticTitle = value.title.isEmpty }
         if n.automaticTitle == true || n.title.isEmpty {
@@ -130,6 +195,7 @@ final class Notes: ObservableObject {
         }
         n.attachments = Self.attachmentDigests(n.markdown)
         records[i] = n
+        retrySchedule.clear(value.id)
         if persist() { message = "草稿已保存到本机" }
     }
     func importFile(_ url: URL) {
@@ -137,7 +203,7 @@ final class Notes: ObservableObject {
         guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 1024 * 1024,
               let text = try? String(contentsOf: url, encoding: .utf8) else { message = "请选择 1 MB 以内的 UTF-8 文字文件"; show(); return }
         create(text, title: String(url.deletingPathExtension().lastPathComponent.prefix(512))); recordEvent("note_imported")
-        if text.contains("![") { message = "文字已导入。文件中的相对路径或远程图片不会自动复制；请通过插入图片重新添加附件。" }
+        if text.contains("![") && !unsavedChanges { message = "文字已导入。文件中的相对路径或远程图片不会自动复制；请通过插入图片重新添加附件。" }
     }
     func choose() {
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.plainText, UTType(filenameExtension: "md") ?? .plainText]; panel.allowsMultipleSelection = true
@@ -145,11 +211,12 @@ final class Notes: ObservableObject {
     }
     func pasteText() {
         guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else { message = "剪贴板没有文字"; show(); return }
+        let previous = selected
         create(text)
-        if let id = selected, var note = records.first(where: { $0.id == id }) {
+        if let id = selected, id != previous, var note = records.first(where: { $0.id == id }) {
             note.sourceURL = Self.clipboardSource(.general)
             edit(note)
-            if note.sourceURL.isEmpty { message = "文字已保存；剪贴板未附带来源，请在来源链接中填写原页面地址" }
+            if note.sourceURL.isEmpty && !unsavedChanges { message = "文字已保存；剪贴板未附带来源，请在来源链接中填写原页面地址" }
         }
     }
     func addImage(id: String) {
@@ -164,21 +231,23 @@ final class Notes: ObservableObject {
         attachImageData(data, id: id)
     }
     func attachImageData(_ data: Data, id: String) {
-        guard let image = try? ShotRaster.image(data),
-              let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let type = CGImageSourceGetType(source) as String? else { message = "请选择 64 MB 以内的图片"; return }
+        guard let image = try? ShotRaster.image(data) else { message = "请选择 64 MB 以内的图片"; return }
         do {
-            guard var note = records.first(where: { $0.id == id }) else { return }
-            // Keep original bytes for formats accepted by the capture API.
-            let supported: [UTType] = [.jpeg, .png, .gif, .webP, .tiff]
-            let bytes = try supported.contains(where: { $0.identifier == type }) ? data : ShotRaster.png(image)
-            let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            guard var note = records.first(where: { $0.id == id && $0.deletedAt == nil }) else { return }
+            // Preserve server-supported formats byte-for-byte. The legacy local
+            // attachment filename is a digest key, independent of content type.
+            let preserves = CaptureImport.supportedExtension(CGImageSourceCreateWithData(data as CFData,nil)) != nil
+            let bytes = try preserves ? data : ShotRaster.png(image)
+            let digest = ShotRaster.digest(bytes)
             note.markdown += "\n\n![图片](/api/zhuazhua/image/\(digest))\n"
             if let error = Self.validationError(note) { message = error; return }
             try FileManager.default.createDirectory(at: attachmentDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let local = attachmentDirectory.appendingPathComponent(digest + ".png")
-            try bytes.write(to: local, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: local.path)
+            if FileManager.default.fileExists(atPath:local.path) {
+                guard OriginalLocation.regularFile(local), try ShotRaster.load(local) == bytes else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+            } else { try ShotStorage.create(bytes,at:local) }
             edit(note)
         } catch { message = "图片保存失败，文字草稿保留" }
     }
@@ -211,12 +280,40 @@ final class Notes: ObservableObject {
         }
         return accepted
     }
-    func enqueue(_ ids: [String]) {
-        for i in records.indices where ids.contains(records[i].id) && records[i].deletedAt == nil { records[i].wantsSync = true }
-        guard persist() else { return }
-        pending.formUnion(ids.filter { id in records.contains { $0.id == id && $0.deletedAt == nil } }); guard !busy else { return }; busy = true
+    func enqueueAutomatic(force:Bool = false, now:Date = Date()) {
+        guard let connection, connection.automatic, connection.libraryVerified, !busy, syncReadable else { return }
+        let dirty = records.filter {
+            $0.needsUpload && $0.remoteConflict == nil && (force || (now.timeIntervalSince($0.modifiedAt) > 3 && retrySchedule.ready($0.id,now:now)))
+        }
+        enqueue(dirty.map(\.id), automaticRequest:true)
+    }
+    func enqueue(_ ids:[String], automaticRequest:Bool = false) {
+        guard !ids.isEmpty, !automaticRequest || connection?.automatic == true else { return }
+        let requested = Set(ids)
+        let eligible = Set(records.filter {
+            requested.contains($0.id) && $0.remoteConflict == nil && $0.needsUpload
+        }.map(\.id))
+        guard !eligible.isEmpty else {
+            if !automaticRequest { message = "没有需要提交的非空笔记，请先处理版本差异" }
+            return
+        }
+        let previous = records
+        for i in records.indices where eligible.contains(records[i].id) { records[i].wantsSync = true }
+        guard persist() else { records = previous; return }
+        for id in eligible {
+            if automaticRequest {
+                if !pending.contains(id) { automaticQueue[id] = connection?.automaticRevision }
+            } else { automaticQueue[id] = nil }
+            pending.insert(id)
+        }
+        guard !busy else { return }
+        busy = true
         Task {
-            while let id = pending.first { pending.remove(id); await sync(id) }
+            while let id = pending.first {
+                pending.remove(id)
+                let revision = automaticQueue.removeValue(forKey:id)
+                await sync(id,automaticRevision:revision)
+            }
             busy = false
         }
     }
@@ -240,31 +337,52 @@ final class Notes: ObservableObject {
     private func recordEvent(_ name: String, outcome: String = "success", durationMs: Int = 0, errorCode: String = "none") {
         if telemetryEnabled { NoteEvents.shared.record(name, outcome: outcome, durationMs: durationMs, errorCode: errorCode) }
     }
-    func retryPending() { if VaultSync.shared.automatic { enqueue(records.filter { $0.wantsSync && $0.syncedAt == nil && !$0.markdown.isEmpty }.map(\.id)) } }
-    func sync(_ id: String) async {
-        guard let note = records.first(where: { $0.id == id && $0.deletedAt == nil }), !note.markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, persist() else { return }
+    func sync(_ id: String, automaticRevision:Int? = nil) async {
+        func allowed() -> Bool {
+            guard let revision = automaticRevision else { return true }
+            guard let connection else { return false }
+            return connection.allowsAutomatic(revision) && connection.libraryVerified && connection.sessionConnected
+        }
+        func authorized(_ endpoint:URL) async throws -> URLRequest {
+            if let connection {
+                return try await connection.authorizedRequest(endpoint,websiteOnly:automaticRevision != nil)
+            }
+            guard let credentialURL else { throw CaptureFailure(message:"笔记同步尚未连接") }
+            let token = try String(contentsOf:credentialURL,encoding:.utf8).trimmingCharacters(in:.whitespacesAndNewlines)
+            return try CaptureAuthorization.request(endpoint,token:token,cookies:[])
+        }
+        guard allowed(), let note = records.first(where:{ $0.id == id }), note.needsUpload,
+              note.remoteConflict == nil, persist() else { return }
         let started = Date(); var errorCode = "unknown"
         do {
             if let validation = Self.validationError(note) { errorCode = "validation"; throw CaptureFailure(message: validation) }
             for digest in note.attachments {
-                let record = WebsiteCapture.shared.records.first(where: { $0.id == digest })
+                guard allowed(), records.first(where:{ $0.id == id })?.modifiedAt == note.modifiedAt else { return }
+                let record = self === Self.shared ? WebsiteCapture.shared.records.first(where: { $0.id == digest }) : nil
                 if record?.vaultSyncedAt != nil { continue }
                 let local = attachmentDirectory.appendingPathComponent(digest + ".png")
                 let file = FileManager.default.fileExists(atPath: local.path) ? local : record.map { URL(fileURLWithPath: $0.file) }
                 guard let file else { throw CaptureFailure(message: "本地附件缺失，请重新插入图片") }
-                try await VaultSync.shared.syncAttachment(digest, file: file, credentialURL: credentialURL, transport: session)
+                let request = try await authorized(URL(string:"https://qiuyiwu.com/api/zhuazhua/captures")!)
+                try await VaultSync.syncAttachment(digest,file:file,request:request,transport:session,connection:connection) {
+                    allowed() && self.records.first(where:{ $0.id == id })?.modifiedAt == note.modifiedAt
+                }
             }
             let f = ISO8601DateFormatter()
             let payload: [String: Any] = ["id":note.id,"title":note.title,"markdown":note.markdown,"tags":note.tags,"sourceURL":note.sourceURL,"collectedAt":f.string(from:note.collectedAt),"modifiedAt":f.string(from:note.modifiedAt),"attachments":note.attachments,"version":note.version]
-            var req = try await CaptureAuthorization.request(URL(string:"https://qiuyiwu.com/api/zhuazhua/notes")!, credentialURL: credentialURL); req.httpMethod = "POST"
+            let endpoint = URL(string:"https://qiuyiwu.com/api/zhuazhua/notes")!
+            var req = try await authorized(endpoint)
+            guard allowed(), records.first(where:{ $0.id == id })?.modifiedAt == note.modifiedAt else { return }
+            req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField:"Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: payload)
             message = "正在同步笔记…"
             let (data, response) = try await session.data(for:req)
+            try connection?.checkAuthorization(response,request:req)
             let json = (try? JSONSerialization.jsonObject(with:data)) as? [String:Any]
             if (response as? HTTPURLResponse)?.statusCode == 409 { errorCode = "conflict"; throw CaptureFailure(message:"网站已有其他版本；本地草稿保留。请在网站核对，或复制为新笔记后同步") }
             guard (response as? HTTPURLResponse)?.statusCode == 200, json?["ok"] as? Bool == true,
-                  let result = json?["note"] as? [String:Any], result["id"] as? String == note.id, let version = result["version"] as? Int, version > 0,
+                  let result = json?["note"] as? [String:Any], result["id"] as? String == note.id, let version = result["version"] as? Int, version > note.version,
                   result["markdown"] as? String == note.markdown,
                   result["title"] as? String == note.title,
                   result["tags"] as? String == note.tags,
@@ -275,7 +393,9 @@ final class Notes: ObservableObject {
                 throw CaptureFailure(message: json?["error"] as? String ?? "同步未完成，请检查连接后重试")
             }
             if let i = records.firstIndex(where: {$0.id == id}) {
+                guard records[i].version == note.version, records[i].remoteConflict == nil else { return }
                 records[i].version = version; records[i].syncedAt = records[i].modifiedAt == note.modifiedAt ? Date() : nil; records[i].error = nil
+                retrySchedule.clear(id)
                 if records[i].syncedAt != nil { records[i].wantsSync = false }
                 guard persist() else {
                     records[i].syncedAt = nil; records[i].wantsSync = true
@@ -285,8 +405,14 @@ final class Notes: ObservableObject {
                 message = records[i].syncedAt == nil ? "已有新修改留在本机，请再次保存并同步" : "已同步到知行档案收件箱"
             }
             recordEvent("note_sync_completed", durationMs: Int(Date().timeIntervalSince(started) * 1000))
+        } catch is CancellationError {
+            message = "同步已暂停，草稿仍保留在本机"
         } catch {
-            if let i = records.firstIndex(where: {$0.id == id}) { records[i].error = error.localizedDescription; _ = persist() }
+            if let i = records.firstIndex(where: {$0.id == id}), records[i].modifiedAt == note.modifiedAt {
+                records[i].error = error.localizedDescription
+                retrySchedule.failed(id)
+                guard persist() else { return }
+            }
             message = "同步失败，草稿保留：" + error.localizedDescription; recordEvent("note_sync_failed", outcome: "failure", durationMs: Int(Date().timeIntervalSince(started) * 1000), errorCode: (error as NSError).domain == NSURLErrorDomain ? "network" : errorCode)
         }
     }
@@ -294,7 +420,19 @@ final class Notes: ObservableObject {
 
 struct NotesView: View {
     @ObservedObject var model: Notes
+    @State private var comparing: TextNote?
     var body: some View {
+        VStack(spacing:0) {
+            if model.unsavedChanges {
+                HStack {
+                    Label("有笔记未写入磁盘",systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
+                    Text(model.message).font(.caption).lineLimit(3).textSelection(.enabled)
+                    Spacer()
+                    Button("重试保存") { if model.persist() { model.message = "笔记已保存到本机" } }
+                    Button("导出副本…") { model.rescueDrafts() }
+                }.padding(12)
+                Divider()
+            }
         HStack(spacing: 0) {
             VStack {
                 HStack { Button("新建") { model.create() }; Button("导入") { model.choose() } }
@@ -308,32 +446,56 @@ struct NotesView: View {
                     }
                 List(selection: $model.selected) {
                     ForEach(model.records.filter { ($0.deletedAt != nil) == model.showingTrash && (model.search.isEmpty || ($0.title + $0.markdown + $0.tags).localizedCaseInsensitiveContains(model.search)) }) { n in
-                        VStack(alignment: .leading) { Text(n.title.isEmpty ? "未命名笔记" : n.title).lineLimit(1); Text(n.syncedAt == nil ? "本地草稿" : "已入档").font(.caption).foregroundStyle(.secondary) }.tag(n.id)
-                            .contextMenu { Button(model.showingTrash ? "恢复笔记" : "移入本机回收站") { model.setTrashed(n.id, trashed: !model.showingTrash) }.disabled(model.busy) }
+                        VStack(alignment: .leading) { Text(n.title.isEmpty ? "未命名笔记" : n.title).lineLimit(1); Text(n.remoteConflict != nil ? "需要核对版本" : (n.error != nil ? "同步待重试" : (n.syncedAt == nil ? "本地草稿" : "已入档"))).font(.caption).foregroundStyle(.secondary) }.tag(n.id)
+                            .contextMenu { Button(model.showingTrash ? "恢复笔记" : "移入回收站") { model.setTrashed(n.id, trashed: !model.showingTrash) }.disabled(model.busy) }
                     }
                 }
-                Toggle("本机回收站", isOn: $model.showingTrash).onChange(of: model.showingTrash) { _, _ in model.selected = nil }
-                Button("重试未同步笔记") { model.enqueue(model.records.filter {$0.wantsSync && $0.syncedAt == nil}.map(\.id)) }.disabled(model.busy)
+                Toggle("回收站", isOn: $model.showingTrash).onChange(of: model.showingTrash) { _, show in
+                    if let id = model.selected, let n = model.records.first(where:{ $0.id == id }),
+                       (n.deletedAt != nil) != show { model.selected = nil }
+                }
+                Text("开启个人库同步后，移入和恢复也会同步。").font(.caption).foregroundStyle(.secondary)
+                let pendingIDs = model.records.filter { $0.wantsSync && $0.needsUpload && $0.remoteConflict == nil }.map(\.id)
+                Button("重试待提交笔记") { model.enqueue(pendingIDs) }.disabled(model.busy || pendingIDs.isEmpty)
             }.padding(12).frame(width: 180)
             Divider()
             if let id = model.selected, let n = model.records.first(where: {$0.id == id}) {
                 VStack(alignment: .leading, spacing: 10) {
-                    TextField("笔记标题（可选）", text: field(n, \.title)).font(.title2)
-                    HStack { TextField("标签", text: field(n, \.tags)); TextField("来源链接（可选）", text: field(n, \.sourceURL)) }
+                    TextField("笔记标题（可选）", text: field(n, \.title)).font(.title2).disabled(n.deletedAt != nil)
+                    HStack { TextField("标签", text: field(n, \.tags)); TextField("来源链接（可选）", text: field(n, \.sourceURL)) }.disabled(n.deletedAt != nil)
                     HStack {
-                        Button("插入剪贴板图片") { model.addImage(id:id) }
+                        Button("插入剪贴板图片") { model.addImage(id:id) }.disabled(n.deletedAt != nil)
                         Button("复制为新笔记") { model.duplicate(n) }
                         Button(n.deletedAt == nil ? "移入回收站" : "恢复笔记") { model.setTrashed(id, trashed: n.deletedAt == nil) }.disabled(model.busy)
                         Spacer()
-                        Button(model.busy ? "同步中…" : "保存并同步") { model.enqueue([id]) }.disabled(model.busy || n.markdown.isEmpty || n.deletedAt != nil).keyboardShortcut("s", modifiers:.command)
+                        Button(model.busy ? "同步中…" : "保存并同步") { model.enqueue([id]) }.disabled(model.busy || !n.needsUpload || n.remoteConflict != nil).keyboardShortcut("s", modifiers:.command)
+                    }
+                    if n.remoteConflict != nil {
+                        HStack {
+                            Label("云端也有修改，已暂停提交这篇笔记",systemImage:"arrow.triangle.branch")
+                            Spacer()
+                            Button("核对版本…") { comparing = n }
+                        }.foregroundStyle(.orange)
                     }
                     HSplitView {
                         VStack(alignment:.leading) { Text("Markdown 原文").font(.caption); TextEditor(text:field(n, \.markdown)).font(.system(.body,design:.monospaced)) }.frame(minWidth:230)
                         VStack(alignment:.leading) { Text("预览 · 可拖入图片").font(.caption); MarkdownNotePreview(markdown:n.markdown).onDrop(of: [UTType.image, UTType.fileURL], isTargeted: nil) { providers in model.dropImages(providers, id: id) } }.frame(minWidth:230)
                     }
+                    .disabled(n.deletedAt != nil)
                     Text(model.message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 }.padding(18)
             } else { VStack { Text("把文字也收进爪爪").font(.title2); Button("新建图文笔记") { model.create() }; Button("粘贴剪贴板文字") { model.pasteText() } }.frame(maxWidth:.infinity,maxHeight:.infinity) }
+        }
+        }.sheet(item:$comparing) { row in
+            if let remote = row.remoteConflict {
+                CompareVersions(title:"笔记有两份修改",local:[row.title,row.tags,row.sourceURL,row.markdown],
+                                cloud:[remote.title,remote.tags,remote.sourceURL,remote.markdown],
+                                labels:["标题","标签","来源","正文"],
+                                explanation:"云端版本保留原来的笔记编号，本机修改另存为新笔记。开启同步后，新笔记也会上传。") {
+                    Button("保留两份笔记") { if model.separateVersions(row) { comparing = nil } }
+                        .disabled(model.busy || !model.records.contains(row))
+                }
+            }
         }
     }
     private func field(_ note: TextNote, _ key: WritableKeyPath<TextNote,String>) -> Binding<String> {

@@ -159,11 +159,16 @@ final class NotesTests: XCTestCase {
         let model = Notes(directory:root,credentialURL:token,session:URLSession(configuration:config),telemetryEnabled:false)
         var n = TextNote(); n.title = "audit"; n.markdown = "old content"; model.records = [n]
         NoteProtocol.status = 200; NoteProtocol.reply = ["ok":true,"note":["id":n.id,"version":1,"markdown":n.markdown,"title":n.title,"tags":n.tags,"sourceURL":n.sourceURL,"attachments":n.attachments]]
-        let started = expectation(description:"request sent")
-        NoteProtocol.onRequest = { started.fulfill() }; NoteProtocol.delay = 0.2
+        var sent = false
+        NoteProtocol.onRequest = { Task { @MainActor in sent = true } }
+        NoteProtocol.delay = 0.3
         defer { NoteProtocol.onRequest = nil; NoteProtocol.delay = 0 }
         let task = Task { await model.sync(n.id) }
-        await fulfillment(of:[started],timeout:3)
+        for _ in 0..<300 {
+            if sent { break }
+            try await Task.sleep(for:.milliseconds(10))
+        }
+        XCTAssertTrue(sent)
         n.markdown = "new content"; model.edit(n)
         await task.value
         let restored = Notes(directory:root,telemetryEnabled:false).records[0]
@@ -221,5 +226,118 @@ final class NotesTests: XCTestCase {
     func testPreviewCannotOpenJavascriptLinks() {
         let rendered = MarkdownNotePreview.inline("[link](javascript:alert) <script>hello</script>")
         XCTAssertTrue(rendered.runs.allSatisfy { $0.link == nil })
+    }
+
+    func testSecondEditorCannotReplaceNewerNotesOrTrashOnFailedSave() throws {
+        let root = try temporary(); defer { try? FileManager.default.removeItem(at:root) }
+        let writer = Notes(directory:root,telemetryEnabled:false)
+        var note = TextNote(title:"草稿",markdown:"one")
+        writer.records = [note]
+        XCTAssertTrue(writer.persist())
+        let old = Notes(directory:root,telemetryEnabled:false)
+        note.markdown = "two"
+        writer.edit(note)
+        old.setTrashed(note.id,trashed:true)
+        XCTAssertNil(old.records.first?.deletedAt)
+        XCTAssertFalse(old.persist())
+        let newer = Notes(directory:root,telemetryEnabled:false)
+        XCTAssertEqual(newer.records.first?.markdown,"two")
+        XCTAssertNil(newer.records.first?.deletedAt)
+    }
+    func testDuplicatingTrashedNoteCreatesVisibleFreshDraft() throws {
+        let root = try temporary(); defer { try? FileManager.default.removeItem(at:root) }
+        let model = Notes(directory:root,telemetryEnabled:false)
+        let original = TextNote(title:"草稿",deletedAt:Date(),markdown:"one",version:4,syncedAt:Date())
+        model.records = [original]; model.showingTrash = true
+        model.duplicate(original)
+        XCTAssertNil(model.records.first?.deletedAt)
+        XCTAssertFalse(model.showingTrash)
+        XCTAssertEqual(model.records.first?.version,0)
+        XCTAssertNil(model.records.first?.syncedAt)
+        XCTAssertEqual(model.records.last,original)
+    }
+
+    func testLocalSaveErrorCanExportWithoutOverwritingOtherEditors() throws {
+        let root = try temporary(); defer { try? FileManager.default.removeItem(at:root) }
+        let notes = Notes(directory:root,telemetryEnabled:false)
+        var note = TextNote(title:"保留文字",markdown:"之前")
+        notes.records = [note]
+        XCTAssertTrue(notes.persist())
+        let ledger = root.appendingPathComponent("notes.json")
+        let changed = Data("another-writer".utf8)
+        try changed.write(to:ledger)
+        note.markdown = "未能保存的新内容"
+        notes.edit(note)
+        XCTAssertTrue(notes.unsavedChanges)
+        XCTAssertFalse(notes.syncReadable)
+        XCTAssertThrowsError(try notes.exportDrafts(to:ledger))
+        XCTAssertEqual(try Data(contentsOf:ledger),changed)
+        let copy = root.appendingPathComponent("rescue.json")
+        try notes.exportDrafts(to:copy)
+        let restored = try JSONDecoder().decode([TextNote].self,from:Data(contentsOf:copy))
+        XCTAssertEqual(restored.first?.markdown,note.markdown)
+        XCTAssertEqual(restored.first?.id,note.id)
+    }
+
+    func testStaleNoteReceiptDoesNotReplaceLocalVersion() async throws {
+        let root = try temporary(); defer { try? FileManager.default.removeItem(at:root) }
+        let token = root.appendingPathComponent("token"); try Data("fake-test-token".utf8).write(to:token)
+        let configuration = URLSessionConfiguration.ephemeral; configuration.protocolClasses = [NoteProtocol.self]
+        let notes = Notes(directory:root,credentialURL:token,session:URLSession(configuration:configuration),telemetryEnabled:false)
+        let draft = TextNote(title:"草稿",markdown:"更新",version:3)
+        notes.records = [draft]
+        NoteProtocol.status = 200
+        NoteProtocol.reply = ["ok":true,"note":["id":draft.id,"version":2,"title":draft.title,"notes":"","tags":"",
+                                         "sourceURL":"","markdown":draft.markdown,"attachments":draft.attachments]]
+        await notes.sync(draft.id)
+        XCTAssertEqual(notes.records.first?.version,3)
+        XCTAssertNil(notes.records.first?.syncedAt)
+        XCTAssertNotNil(notes.records.first?.error)
+    }
+
+    func testCloudConflictHoldsUploadsAndKeepsBothNotesOnRequest() throws {
+        let root = try temporary(); defer { try? FileManager.default.removeItem(at:root) }
+        let notes = Notes(directory:root,telemetryEnabled:false)
+        let draft = TextNote(title:"记录",markdown:"本机正文",version:2,wantsSync:true)
+        notes.records = [draft]
+        let stamp = "2026-11-01T12:00:00Z"
+        let other = RemoteLibrary.Memo(id:draft.id,title:draft.title,markdown:"云端正文",tags:"",sourceURL:"",
+                                        collectedAt:stamp,modifiedAt:stamp,version:3,attachments:[])
+        let library = RemoteLibrary(rows:[:],pictures:[],notes:[other])
+        XCTAssertEqual(try notes.receive(library),1)
+        let saved = try XCTUnwrap(notes.records.first)
+        XCTAssertFalse(saved.wantsSync)
+        XCTAssertEqual(saved.remoteConflict,other)
+        notes.enqueue([draft.id])
+        XCTAssertFalse(notes.busy)
+        notes.edit(TextNote(id:saved.id,title:saved.title,markdown:"新内容",version:2,remoteConflict:other))
+        XCTAssertFalse(notes.separateVersions(saved))
+        XCTAssertTrue(notes.separateVersions(notes.records[0]))
+        let after = Notes(directory:root,telemetryEnabled:false)
+        XCTAssertEqual(after.records.count,2)
+        XCTAssertEqual(after.records.last?.markdown,"云端正文")
+        XCTAssertEqual(after.records.first?.markdown,"新内容")
+        XCTAssertEqual(after.records.last?.id,saved.id)
+        XCTAssertFalse(after.records[0].id == saved.id)
+        XCTAssertNil(after.records.first?.remoteConflict)
+        XCTAssertNotNil(after.records.last?.syncedAt)
+        XCTAssertTrue(after.records[0].needsUpload)
+    }
+
+    func testLostNoteReceiptRecognizesMatchingCloudContentAndPreservesLocalTitlePreference() throws {
+        let root = try temporary(); defer { try? FileManager.default.removeItem(at:root) }
+        let notes = Notes(directory:root,telemetryEnabled:false)
+        let draft = TextNote(title:"摘要",automaticTitle:true,markdown:"摘要",version:1,wantsSync:true,error:"offline")
+        notes.records = [draft]
+        let stamp = "2026-11-01T12:00:00Z"
+        let other = RemoteLibrary.Memo(id:draft.id,title:draft.title,markdown:draft.markdown,tags:"",sourceURL:"",
+                                        collectedAt:stamp,modifiedAt:stamp,version:2,attachments:[])
+        XCTAssertEqual(try notes.receive(.init(rows:[:],pictures:[],notes:[other])),0)
+        let saved = try XCTUnwrap(notes.records.first)
+        XCTAssertEqual(saved.automaticTitle,true)
+        XCTAssertEqual(saved.version,2)
+        XCTAssertFalse(saved.needsUpload)
+        XCTAssertNil(saved.remoteConflict)
+        XCTAssertNil(saved.error)
     }
 }

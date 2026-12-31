@@ -80,9 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         clipboardWatcher = ClipboardWatcher { [weak self] url in self?.hangCapture(url) }
         if ClipboardWatcher.isEnabled { clipboardWatcher.start() }
 
-        Notes.shared.retryPending()
         HighlightUI.shared.start()
-        CaptureSettings.shared.restoreSession()
         LibrarySync.shared.start()
         CaptureImport.shared.onImported = { [weak self] url in self?.hangCapture(url,archived:true) }
         registerShortcut()
@@ -171,7 +169,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Keep login launches quiet. Screenshot collection stays opt-in in Settings.
         let launch = NSAppleEventManager.shared().currentAppleEvent
         let login = launch?.paramDescriptor(forKeyword:AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
-        if !login { CaptureDrawer.shared.show() }
+        if CommandLine.arguments.contains("--show-screenshot-settings") { ShotMenu.settings() }
+        else if !login { CaptureDrawer.shared.show() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -191,8 +190,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         log.notice("Open requested: present=\(self.isPresent), revealed=\(self.isRevealed), visible=\(self.panel.isVisible)")
     }
 
+    private var wantsReopen = false
+    func restartForScreenAccess() {
+        guard !ShotStudio.shared.capturing else {
+            HighlightUI.shared.notice("请先完成截图")
+            return
+        }
+        wantsReopen = true
+        NSApp.terminate(nil)
+        wantsReopen = false
+    }
+
     func applicationShouldTerminate(_ sender:NSApplication) -> NSApplication.TerminateReply {
-        ShotStudio.shared.mayQuit() ? .terminateNow : .terminateCancel
+        guard WebsiteCapture.shared.mayQuit(), Notes.shared.mayQuit(), ShotStudio.shared.mayQuit() else { return .terminateCancel }
+        if wantsReopen {
+            do { try ScreenPermission.scheduleReopen() }
+            catch {
+                HighlightUI.shared.notice("未能安排重新打开，请手动退出后重开爪爪")
+                return .terminateCancel
+            }
+        }
+        return .terminateNow
     }
     func applicationWillTerminate(_ notification: Notification) {
         if Inbox.isEnabled { Inbox.restore() }

@@ -30,6 +30,8 @@ struct CaptureRecord: Codable, Identifiable, Equatable {
     var shotOrigin: ShotOrigin?
     var remoteStamp: String?
     var vaultError: String?
+    var remoteConflict: RemoteLibrary.Picture?
+    var previousMetadata: PictureMetadata?
 
     var canRetryWorkspace: Bool { state == "待重试" && originalAvailable }
     var workspaceStatus: String {
@@ -67,6 +69,9 @@ final class WebsiteCapture: ObservableObject {
     @Published var working = false
     @Published var page = 1
     @Published var selection: String?
+    @Published var recordFilter: CaptureFilter = .all
+    @Published var recordSearch = ""
+    @Published var pictureDrafts: [String: PictureDraft] = [:]
     @Published var selectedFolder: String {
         didSet { preferences.set(selectedFolder, forKey: "captureFolder") }
     }
@@ -99,18 +104,21 @@ final class WebsiteCapture: ObservableObject {
         config.httpCookieStorage = nil
         return URLSession(configuration: config, delegate: redirects, delegateQueue: nil)
     }()
-    private var ledger: URL { storage.appendingPathComponent("captures.json") }
+    private let ledger: LocalLedger
+    var syncReadable: Bool { ledgerReadable }
     init(storage: URL = WebsiteCapture.directory, preferences: UserDefaults = .standard,
          session: URLSession? = nil,
          cookies: @escaping () async -> [HTTPCookie] = { await WKWebsiteDataStore.default().httpCookieStore.allCookies() }) {
+        self.ledger = LocalLedger(storage.appendingPathComponent("captures.json"))
         self.storage = storage; self.preferences = preferences; self.suppliedSession = session; self.cookiesProvider = cookies
         selectedFolder = preferences.string(forKey: "captureFolder") ?? ""
         automatic = preferences.bool(forKey: "captureAutomatic")
         do {
             try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true,
                                                    attributes: [.posixPermissions: 0o700])
-            if FileManager.default.fileExists(atPath: ledger.path) {
-                records = try JSONDecoder().decode([CaptureRecord].self, from: Data(contentsOf: ledger))
+            if let saved = try ledger.load([CaptureRecord].self) {
+                guard Set(saved.map(\.id)).count == saved.count, saved.allSatisfy({ Merge.valid($0.id) }) else { throw CocoaError(.fileReadCorruptFile) }
+                records = saved.map { $0.relocated(to:storage) }
                 for i in records.indices where records[i].state == "待保存" { records[i].state = "已收集" }
                 for i in records.indices where records[i].state == "正在上传" {
                     records[i].state = "待重试"
@@ -122,13 +130,13 @@ final class WebsiteCapture: ObservableObject {
     func startOCR() {
         Task { await LibrarySync.shared.run() }
         ocrEnabled = true
-        for record in records where record.ocrText == nil && FileManager.default.fileExists(atPath:record.file) { recognize(record.id) }
+        for record in records where record.ocrText == nil && record.originalAvailable { recognize(record.id) }
         if VaultSync.shared.connected && VaultSync.shared.automatic {
             VaultSync.shared.enqueue(records.filter { $0.ocrText != nil && $0.readyForSync }.map(\.id), model:self,automaticRequest:true)
         }
     }
     func recognize(_ id: String) {
-        guard ledgerReadable, !recognizing.contains(id), let record = records.first(where: { $0.id == id }) else { return }
+        guard ledgerReadable, !recognizing.contains(id), let record = records.first(where: { $0.id == id }), record.originalAvailable else { return }
         recognizing.insert(id)
         Task {
             defer {
@@ -136,14 +144,20 @@ final class WebsiteCapture: ObservableObject {
                 if usesProductionLibrary && VaultSync.shared.automatic { VaultSync.shared.enqueue([id], model:self,automaticRequest:true) }
             }
             do {
-                let text = try await CaptureOCR.shared.recognize(file: record.file)
+                let bytes = try await Task.detached(priority:.utility) { try record.verifiedImage() }.value
+                let text = try await CaptureOCR.shared.recognize(data: bytes)
                 guard let i = records.firstIndex(where: { $0.id == id }) else { return }
-                records[i].vaultSyncedAt = nil
+                guard records[i].ocrText == record.ocrText else { return }
+                let before = records[i]
+                if (records[i].ocrText ?? "") != text { records[i].vaultSyncedAt = nil }
                 records[i].ocrText = text
                 records[i].ocrError = nil
-                try persist()
+                do { try persist() } catch { records[i] = before; throw error }
             } catch {
-                if let i = records.firstIndex(where: { $0.id == id }) { records[i].ocrError = error.localizedDescription }
+                if let i = records.firstIndex(where: { $0.id == id }) {
+                    records[i].ocrError = error.localizedDescription
+                    try? persist()
+                }
                 message = "文字识别失败，可右键图片重试：\(error.localizedDescription)"
             }
         }
@@ -156,13 +170,7 @@ final class WebsiteCapture: ObservableObject {
     }
     func persist() throws {
         guard ledgerReadable else { throw CaptureFailure(message: "本地记录无法读取，已停止写入以保护原记录") }
-        let temporary = storage.appendingPathComponent(".captures-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        try JSONEncoder().encode(records).write(to: temporary, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
-        guard rename(temporary.path, ledger.path) == 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-        }
+        try ledger.save(records)
     }
     @discardableResult
     func stage(_ url: URL, name: String? = nil, allowAutomatic: Bool = true, origin: ShotOrigin? = nil) -> String? {
@@ -184,21 +192,24 @@ final class WebsiteCapture: ObservableObject {
         if let old = records.first(where: { $0.id == id }) {
             let target = URL(fileURLWithPath:old.file)
             if FileManager.default.fileExists(atPath:target.path) {
-                guard try ShotRaster.load(target) == bytes else {
+                guard old.originalAvailable, try ShotRaster.load(target) == bytes else {
                     throw CaptureFailure(message:"原图校验不一致，已保留现有文件")
                 }
             } else {
-                guard target.deletingLastPathComponent().standardizedFileURL.path == storage.standardizedFileURL.path,
-                      target.deletingPathExtension().lastPathComponent == id else { throw ShotRaster.invalid }
+                guard old.belongs(to:storage) else { throw ShotRaster.invalid }
                 try ShotStorage.create(bytes,at:target)
+                if let i = records.firstIndex(where:{ $0.id == id }), old.vaultError != nil {
+                    records[i].vaultError = nil
+                    do { try persist() } catch { records[i] = old; throw error }
+                }
                 if ocrEnabled && old.ocrText == nil { recognize(id) }
             }
-            return old
+            return records.first(where:{ $0.id == id }) ?? old
         }
-        let ext = (source?.pathExtension.lowercased()).flatMap { $0.isEmpty ? nil : $0 } ?? "png"
+        let ext = OriginalLocation.safeExtension(source?.pathExtension, bytes: bytes)
         let local = storage.appendingPathComponent(id).appendingPathExtension(ext)
         if FileManager.default.fileExists(atPath:local.path) {
-            guard try ShotRaster.load(local) == bytes else { throw CaptureFailure(message:"同名文件校验失败，已保留原件") }
+            guard OriginalLocation.regularFile(local), try ShotRaster.load(local) == bytes else { throw CaptureFailure(message:"同名文件校验失败，已保留原件") }
         } else { try ShotStorage.create(bytes,at:local) }
         let row = CaptureRecord(id:id, source:source?.path ?? local.path, file:local.path,
                                 name:name, created:origin?.captured ?? Date(), shotOrigin:origin)
@@ -223,10 +234,12 @@ final class WebsiteCapture: ObservableObject {
     /// Recover only the exact original. Never bind an unrelated image to another
     /// record, and never overwrite a file that reappeared during recovery.
     func repair(_ id:String,from url:URL) throws {
-        guard let row = records.first(where:{ $0.id == id }), !row.originalAvailable,
-              !ShotStorage.standard.owns(url) else { throw CaptureFailure(message:"无法替换此原图") }
+        guard ledgerReadable, let row = records.first(where:{ $0.id == id }), !row.originalAvailable,
+              OriginalRecovery.safeFile(url) else { throw CaptureFailure(message:"无法替换此原图") }
         let bytes = try ShotRaster.load(url)
-        guard ShotRaster.digest(bytes) == id else { throw CaptureFailure(message:"文件与原图不一致，记录保持不变") }
+        guard ShotRaster.digest(bytes) == id, (try? ShotRaster.image(bytes)) != nil else {
+            throw CaptureFailure(message:"文件与原图不一致，记录保持不变")
+        }
         _ = try store(bytes,source:url,name:row.name,origin:row.shotOrigin,allowAutomatic:false)
         if let i = records.firstIndex(where:{ $0.id == id }), records[i].originalAvailable {
             records[i].vaultError = nil
@@ -250,7 +263,7 @@ final class WebsiteCapture: ObservableObject {
     }
     func status(_ url: URL) -> String? {
         guard let r = records.first(where: { $0.source == url.path || $0.file == url.path }) else { return nil }
-        return VaultSync.shared.syncState(for:r).label
+        return VaultSync.shared.description(for:r)
     }
     func request(_ path: String, method: String = "GET", body: Data? = nil,
                  contentType: String = "application/json") async throws -> [String: Any] {

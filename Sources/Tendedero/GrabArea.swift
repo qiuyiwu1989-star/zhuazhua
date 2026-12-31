@@ -49,7 +49,7 @@ struct GrabArea: NSViewRepresentable {
             menu.autoenablesItems = false
             if let record = WebsiteCapture.shared.records.first(where:{ $0.source == item.url.path || $0.file == item.url.path }) {
                 let state = VaultSync.shared.syncState(for:record)
-                let status = ClosureMenuItem(state.label) { CaptureSettings.shared.show(collection:true,recordID:record.id) }
+                let status = ClosureMenuItem(VaultSync.shared.description(for:record)) { CaptureSettings.shared.show(collection:true,recordID:record.id) }
                 menu.addItem(status)
                 if state == .retry || state == .local {
                     menu.addItem(ClosureMenuItem("同步到知行档案") {
