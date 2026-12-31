@@ -214,6 +214,24 @@ struct StudioSmoke {
         try await libraryPreviews(card)
         WebsiteCapture.shared.records = []
         try WebsiteCapture.shared.persist()
+        let changing = FileManager.default.temporaryDirectory.appendingPathComponent("reuse.png")
+        let initial = try ShotRaster.png(sample)
+        try initial.write(to:changing)
+        try check(line.hang(changing,quietly:true) != nil,"first capture at fixed path")
+        try result.write(to:changing,options:.atomic)
+        try check(line.hang(changing,quietly:true) != nil,"replacement at same path makes second card")
+        let cards = line.items.filter { !$0.falling }
+        try check(cards.count == 2 && cards[0].url != cards[1].url,"different versions use different files")
+        try check(try ShotRaster.load(cards[0].url) == initial,"first card still opens original")
+        try check(try ShotRaster.load(cards[1].url) == result,"second card opens replacement")
+        try check(line.hang(changing,quietly:true) == nil && line.liveCount == 2,"no duplicate after second notification")
+        try initial.write(to:changing,options:.atomic)
+        _ = line.hang(changing,quietly:true)
+        try check(line.liveCount == 2 && WebsiteCapture.shared.records.count == 2,"returning to a previous version reuses card")
+        let reopened = Line()
+        try check(Set(reopened.items.compactMap(\.recordID)).count == 2,"both card links survive restart")
+        WebsiteCapture.shared.records = []
+        try WebsiteCapture.shared.persist()
         let s = NSWindow(contentRect:CGRect(x:190,y:120,width:695,height:610),styleMask:[.titled,.closable],backing:.buffered,defer:false)
         s.isReleasedWhenClosed = false
         let settings = NSHostingView(rootView:ShotSettings())

@@ -130,15 +130,19 @@ final class Notes: ObservableObject {
         default: show(); return false
         }
     }
-    func create(_ text: String = "", title: String = "") {
-        guard readable else { show(); return }
-        guard text.utf8.count <= 1024 * 1024 else { message = "文字不能超过 1 MB"; show(); return }
+    @discardableResult func create(_ text: String = "", title: String = "", source:String = "") -> Bool {
+        guard readable else { show(); return false }
+        guard text.utf8.count <= 1024 * 1024 else { message = "文字不能超过 1 MB"; show(); return false }
         var n = TextNote(); n.markdown = text; n.title = title.isEmpty ? Self.suggestTitle(text) : title; n.automaticTitle = title.isEmpty
+        n.sourceURL = source
         n.attachments = Self.attachmentDigests(text)
-        if let error = Self.validationError(n) { message = error; show(); return }
+        if let error = Self.validationError(n) { message = error; show(); return false }
         showingTrash = false; search = ""
         records.insert(n, at: 0); selected = n.id
-        _ = persist(); show(); recordEvent("note_editor_opened")
+        let saved = persist()
+        if saved { message = "草稿已保存到本机" }
+        show(); recordEvent("note_editor_opened")
+        return saved
     }
     @discardableResult
     func setTrashed(_ id: String, trashed: Bool, fromCloud: Bool = false) -> Bool {
@@ -173,6 +177,7 @@ final class Notes: ObservableObject {
         records.insert(note, at: 0); selected = note.id; _ = persist()
     }
     func show(id:String? = nil) {
+        guard ledger.url.deletingLastPathComponent().standardizedFileURL.path == WebsiteCapture.directory.standardizedFileURL.path else { return }
         if let id, let note = records.first(where:{ $0.id == id }) {
             search = ""
             showingTrash = note.deletedAt != nil
@@ -198,37 +203,45 @@ final class Notes: ObservableObject {
         retrySchedule.clear(value.id)
         if persist() { message = "草稿已保存到本机" }
     }
-    func importFile(_ url: URL) {
+    @discardableResult func importFile(_ url: URL) -> Bool {
         let access = url.startAccessingSecurityScopedResource(); defer { if access { url.stopAccessingSecurityScopedResource() } }
-        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 1024 * 1024,
-              let text = try? String(contentsOf: url, encoding: .utf8) else { message = "请选择 1 MB 以内的 UTF-8 文字文件"; show(); return }
-        create(text, title: String(url.deletingPathExtension().lastPathComponent.prefix(512))); recordEvent("note_imported")
-        if text.contains("![") && !unsavedChanges { message = "文字已导入。文件中的相对路径或远程图片不会自动复制；请通过插入图片重新添加附件。" }
+        guard url.isFileURL, let info = try? url.resourceValues(forKeys:[.fileSizeKey,.isRegularFileKey,.isSymbolicLinkKey]),
+              info.isRegularFile == true, info.isSymbolicLink != true, let size = info.fileSize, size <= 1024 * 1024,
+              let text = try? String(contentsOf:url,encoding:.utf8) else {
+            message = "请选择 1 MB 以内的 UTF-8 文字文件"; show(); return false
+        }
+        guard create(text,title:String(url.deletingPathExtension().lastPathComponent.prefix(512))) else { return false }
+        recordEvent("note_imported")
+        if text.contains("![") { message = "文字已导入。文件中的相对路径或远程图片不会自动复制，请通过插入图片重新添加附件。" }
+        return true
     }
     func choose() {
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.plainText, UTType(filenameExtension: "md") ?? .plainText]; panel.allowsMultipleSelection = true
         panel.begin { result in if result == .OK { for url in panel.urls { self.importFile(url) } } }
     }
-    func pasteText() {
-        guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else { message = "剪贴板没有文字"; show(); return }
-        let previous = selected
-        create(text)
-        if let id = selected, id != previous, var note = records.first(where: { $0.id == id }) {
-            note.sourceURL = Self.clipboardSource(.general)
-            edit(note)
-            if note.sourceURL.isEmpty && !unsavedChanges { message = "文字已保存；剪贴板未附带来源，请在来源链接中填写原页面地址" }
+    func pasteText(_ board:NSPasteboard = .general) {
+        let count = board.changeCount
+        guard let text = ShotClipboard.plainText(board) else {
+            message = "请先复制普通文字。文件、临时和私密内容不会自动加入笔记。"; show(); return
+        }
+        let source = Self.clipboardSource(board)
+        guard count == board.changeCount else { message = "剪贴板已变化，请重新粘贴"; return }
+        if create(text,source:source), source.isEmpty {
+            message = "文字已保存。剪贴板未附带来源，可手动添加来源链接。"
         }
     }
-    func addImage(id: String) {
-        let board = NSPasteboard.general
-        if board.types?.contains(ShotClipboard.transient) == true && board.types?.contains(ShotClipboard.marker) == true {
-            message = "临时截图不可直接加入同步笔记"; return
+    func addImage(id: String,board:NSPasteboard = .general) {
+        let count = board.changeCount
+        guard !ShotClipboard.isRestricted(board), board.pasteboardItems?.count == 1 else {
+            message = "请复制单张图片。临时和私密内容不会加入同步笔记。"; return
         }
         let file = (board.readObjects(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) as? [URL])?.first
-        if let file, ShotStorage.standard.owns(file) { message = "私密截图不可直接加入同步笔记"; return }
+        if let file, !OriginalRecovery.safeFile(file) {
+            message = "原图未下载、不可读取或属于本机私密文件"; return
+        }
         let bytes = file.flatMap { try? ShotRaster.load($0) } ?? ShotRaster.clipboardBytes(board)
-        guard let data = bytes, (try? ShotRaster.image(data)) != nil else { message = "请先复制一张可读取的图片"; return }
-        attachImageData(data, id: id)
+        guard let data = bytes, board.changeCount == count else { message = "请先复制一张可读取的图片"; return }
+        attachImageData(data, id:id)
     }
     func attachImageData(_ data: Data, id: String) {
         guard let image = try? ShotRaster.image(data) else { message = "请选择 64 MB 以内的图片"; return }
@@ -255,6 +268,10 @@ final class Notes: ObservableObject {
     func dropImages(_ providers: [NSItemProvider], id: String) -> Bool {
         var accepted = false
         for provider in providers {
+            let types = provider.registeredTypeIdentifiers.map { NSPasteboard.PasteboardType($0) }
+            guard QuotePasteboard.privateTypes.isDisjoint(with:types) else {
+                message = "临时或私密内容不会加入笔记"; continue
+            }
             if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
                 accepted = true
                 provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier) { item, _ in
@@ -263,11 +280,14 @@ final class Notes: ObservableObject {
                         guard let url, url.isFileURL else { self.message = "无法读取拖入的图片"; return }
                         guard !ShotStorage.standard.owns(url) else { self.message = "私密截图不可直接加入同步笔记"; return }
                         let scope = url.startAccessingSecurityScopedResource(); defer { if scope { url.stopAccessingSecurityScopedResource() } }
-                        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 64 * 1024 * 1024,
-                              let data = try? Data(contentsOf: url) else { self.message = "无法读取图片，或图片超过 64 MB"; return }
+                        guard OriginalRecovery.safeFile(url), let data = try? ShotRaster.load(url) else {
+                            self.message = "请先下载原图，并确认图片小于 64 MB"; return
+                        }
                         self.attachImageData(data, id: id)
                     }
                 }
+            } else if ShotClipboard.representsFile(types) {
+                message = "未收到原图，请先存到访达再拖入"
             } else if let type = provider.registeredTypeIdentifiers.first(where: { UTType($0)?.conforms(to: .image) == true }) {
                 accepted = true
                 provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in

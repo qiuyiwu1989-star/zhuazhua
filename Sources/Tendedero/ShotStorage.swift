@@ -119,16 +119,19 @@ enum ShotRaster {
         return data as Data
     }
 
+    static let imageTypes: [NSPasteboard.PasteboardType] = [
+        .png, .init("public.jpeg"), .init("public.heic"), .init("public.heif"),
+        .init("org.webmproject.webp"), .init("com.compuserve.gif"), .tiff
+    ]
     /// Do not ask AppKit to synthesise an NSImage from a file promise or icon.
     @MainActor static func clipboardBytes(_ board: NSPasteboard) -> Data? {
-        let types = board.types ?? []
-        if types.contains(where: {
-            $0 == .fileURL || $0.rawValue == "NSFilenamesPboardType" || $0.rawValue.lowercased().contains("promis")
-        }) { return nil }
-        for t in [NSPasteboard.PasteboardType.png, .tiff, .init("public.jpeg"), .init("public.heic"),
-                  .init("public.heif"), .init("org.webmproject.webp"), .init("com.compuserve.gif")] {
-            if types.contains(t), let bytes = board.data(forType:t), bytes.count <= limit,
-               let source = CGImageSourceCreateWithData(bytes as CFData,nil), readable(source) { return bytes }
+        let count = board.changeCount
+        guard !ShotClipboard.isRestricted(board), let items = board.pasteboardItems,
+              items.count == 1, let item = items.first, !ShotClipboard.representsFile(item.types) else { return nil }
+        for type in imageTypes where item.types.contains(type) {
+            if let bytes = item.data(forType:type), bytes.count <= limit,
+               let source = CGImageSourceCreateWithData(bytes as CFData,nil), readable(source),
+               count == board.changeCount { return bytes }
         }
         return nil
     }
@@ -137,6 +140,25 @@ enum ShotRaster {
 @MainActor enum ShotClipboard {
     static let marker = NSPasteboard.PasteboardType("com.qiuyiwu.capture.output")
     static let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+
+    static func representsFile(_ types:[NSPasteboard.PasteboardType]) -> Bool {
+        types.contains {
+            $0 == .fileURL || $0.rawValue == "NSFilenamesPboardType" ||
+            $0.rawValue == "com.apple.finder.node" || $0.rawValue.lowercased().contains("promis")
+        }
+    }
+    static func isRestricted(_ board:NSPasteboard) -> Bool {
+        guard let items = board.pasteboardItems else { return true }
+        return items.contains { !QuotePasteboard.privateTypes.isDisjoint(with:$0.types) }
+    }
+    static func plainText(_ board:NSPasteboard) -> String? {
+        let count = board.changeCount
+        guard !isRestricted(board), let items = board.pasteboardItems, items.count == 1,
+              let item = items.first, !representsFile(item.types), let text = item.string(forType:.string),
+              !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+              !text.hasPrefix("file://"), count == board.changeCount else { return nil }
+        return text
+    }
 
     static func text(_ value:String, on board:NSPasteboard = .general, localOnly:Bool) -> Bool {
         let item = NSPasteboardItem()

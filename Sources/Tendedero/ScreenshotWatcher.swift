@@ -11,8 +11,32 @@ final class ScreenshotWatcher {
     /// Screen recordings carry no tag, so they are only picked up in
     /// Tendedero's own folder, where nothing else is saved.
     private let acceptsRecordings: Bool
-    private var known: Set<String>?
+    private struct FileStamp: Equatable {
+        let inode: UInt64
+        let created: Date
+        let modified: Date
+        let size: Int64
+
+        init?(_ url:URL) {
+            var info = stat()
+            guard lstat(url.path,&info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+            inode = info.st_ino
+            size = info.st_size
+            created = Self.date(info.st_birthtimespec)
+            modified = Self.date(info.st_mtimespec)
+        }
+        private static func date(_ t:timespec) -> Date {
+            Date(timeIntervalSince1970:Double(t.tv_sec) + Double(t.tv_nsec) / 1_000_000_000)
+        }
+    }
+    private var known: [String:FileStamp]?
     private var attempts = [String:Int]()
+    private var generation = 0
+    private var reconnect:DispatchWorkItem?
+    private var reconnectDelay:Double = 0.5
+    private var reconnecting = false
+    private var lastScan = Date()
+    private let onAvailability:(Bool)->Void
     private var source: DispatchSourceFileSystemObject?
     private var pending: DispatchWorkItem?
     /// A `start()` that is still waiting on the folder, off the main thread.
@@ -26,14 +50,16 @@ final class ScreenshotWatcher {
     private let onNew: (URL) -> Void
     private let onChange: () -> Void
 
-    private static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "heic", "tif", "tiff", "gif", "webp"]
+    private static let imageExtensions = Set(OriginalLocation.extensions)
 
     static let desktop = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop")
 
     /// Watches the folder macOS saves screenshots to, or a given folder.
     /// `anyImage` takes every new image even on the Desktop, for a folder
     /// the user chose to watch.
-    init(folder: URL? = nil, anyImage: Bool = false, onNew: @escaping (URL) -> Void, onChange: @escaping () -> Void) {
+    init(folder: URL? = nil, anyImage: Bool = false, onAvailability:@escaping (Bool)->Void = {_ in},
+         onNew: @escaping (URL) -> Void, onChange: @escaping () -> Void) {
+        self.onAvailability = onAvailability
         self.onNew = onNew
         self.onChange = onChange
         self.folder = folder ?? Self.screenshotFolder()
@@ -72,11 +98,16 @@ final class ScreenshotWatcher {
     func start() {
         stopped = false
         guard source == nil, !starting else { return }
+        reconnect?.cancel(); reconnect = nil
+        let run = generation
         starting = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let fd = open(self.folder.path, O_EVTONLY)
-            DispatchQueue.main.async { self.watch(fd) }
+            let fd = open(self.folder.path, O_EVTONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+            DispatchQueue.main.async {
+                guard self.generation == run else { if fd >= 0 { close(fd) }; return }
+                self.watch(fd)
+            }
         }
     }
 
@@ -88,17 +119,39 @@ final class ScreenshotWatcher {
             if fd >= 0 { close(fd) }
             return
         }
-        guard fd >= 0 else {
-            NSLog("Tendedero: cannot watch \(folder.path)")
-            return
-        }
+        guard fd >= 0 else { scheduleReconnect(); return }
         let src = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd, eventMask: [.write, .rename, .delete], queue: .main)
-        src.setEventHandler { [weak self] in self?.scheduleScan() }
+            fileDescriptor: fd, eventMask: [.write, .rename, .delete, .revoke], queue: .main)
+        let run = generation
+        src.setEventHandler { [weak self] in
+            guard let self, self.generation == run, let current = self.source else { return }
+            if !current.data.intersection([.rename,.delete,.revoke]).isEmpty {
+                self.scheduleReconnect()
+            } else { self.scheduleScan() }
+        }
         src.setCancelHandler { close(fd) }
         src.resume()
         source = src
         refresh()
+    }
+
+    private func scheduleReconnect() {
+        guard !stopped else { return }
+        generation += 1
+        reconnecting = true
+        source?.cancel(); source = nil
+        pending?.cancel(); pending = nil
+        starting = false; listing = false; missed = false
+        reconnect?.cancel()
+        onAvailability(false)
+        let run = generation
+        let task = DispatchWorkItem { [weak self] in
+            guard let self, self.generation == run, !self.stopped else { return }
+            self.start()
+        }
+        reconnect = task
+        DispatchQueue.main.asyncAfter(deadline:.now()+reconnectDelay,execute:task)
+        reconnectDelay = min(30,reconnectDelay * 2)
     }
 
     /// Safe to call while `start()` or a listing is still pending: the file
@@ -106,6 +159,11 @@ final class ScreenshotWatcher {
     /// afterwards is dropped.
     func stop() {
         stopped = true
+        generation += 1
+        starting = false; listing = false
+        reconnect?.cancel(); reconnect = nil
+        reconnecting = true
+        lastScan = Date()
         missed = false
         pending?.cancel()
         pending = nil
@@ -131,46 +189,71 @@ final class ScreenshotWatcher {
         }
         guard !stopped else { return }
         listing = true
+        let run = generation
         let prior = known
+        let scanned = Date()
+        let since = reconnecting ? lastScan : launchDate
+        let firstListing = prior == nil || reconnecting
         DispatchQueue.global(qos:.userInitiated).async { [weak self] in
             guard let self else { return }
             // An unreadable directory is not an empty directory. Replaying
             // every old image after a transient error would leak old captures.
             guard let files = self.listFolder() else {
                 DispatchQueue.main.async {
-                    self.listing = false
-                    if !self.stopped && self.missed { self.missed = false; self.refresh() }
+                    if self.generation == run { self.scheduleReconnect() }
                 }
                 return
             }
-            let base = prior ?? Set(files.filter { self.creationDate($0) < self.launchDate }.map(\.path))
-            let candidates = files.filter { !base.contains($0.path) && self.isCandidate($0) }
+            var current = [String:FileStamp]()
             var ready:[URL] = [], incomplete:Set<String> = []
-            for url in candidates {
+            for (url,stamp) in files {
+                current[url.path] = stamp
+                // Never replay a backup on initial mount or after a replacement
+                // directory appears. Catch images created while disconnected.
+                if firstListing && stamp.created < since { continue }
+                if let previous = prior?[url.path] {
+                    if previous == stamp { continue }
+                    // Touching or editing a historical file in place isn't a new capture.
+                    if previous.inode == stamp.inode && previous.created < since { continue }
+                }
+                guard self.isCandidate(url) else { continue }
                 if isRecording(url) || Self.completeImage(url) { ready.append(url) }
                 else { incomplete.insert(url.path) }
             }
-            let loaded = ready, waiting = incomplete
-            DispatchQueue.main.async { self.adopt(files, loaded, waiting) }
+            let listed = current, loaded = ready, waiting = incomplete
+            DispatchQueue.main.async {
+                guard self.generation == run else { return }
+                self.lastScan = scanned
+                self.adopt(listed,loaded,waiting)
+            }
         }
     }
 
-    /// Takes a finished listing, reports what is new, then runs the listing
-    /// that was asked for while this one was in flight.
-    private func adopt(_ files:[URL],_ ready:[URL],_ waiting:Set<String>) {
+    /// Never report a listing produced by a retired watcher.
+    private func adopt(_ files:[String:FileStamp],_ ready:[URL],_ waiting:Set<String>) {
         listing = false
         guard !stopped else { return }
         let first = known == nil
-        var next = Set(files.map(\.path))
+        if first || reconnecting { onAvailability(true) }
+        reconnectDelay = 0.5
+        reconnecting = false
+        var next = files
         attempts = attempts.filter { waiting.contains($0.key) }
         for path in waiting {
             let n = attempts[path,default:0]+1
             attempts[path] = n
-            if n <= 15 { next.remove(path) }
+            if n <= 15 { next[path] = nil }
             else { attempts[path] = nil }
         }
         known = next
-        for url in ready { onNew(url) }
+        for url in ready {
+            guard FileStamp(url) == next[url.path] else {
+                known?[url.path] = nil
+                missed = true
+                continue
+            }
+            onNew(url)
+        }
         if !first { onChange() }
         if missed {
             missed = false
@@ -189,18 +272,18 @@ final class ScreenshotWatcher {
               ShotRaster.readable(source) else { return false }
         return CGImageSourceGetStatusAtIndex(source,0) == .statusComplete
     }
-    private func listFolder() -> [URL]? {
+    private func listFolder() -> [(URL,FileStamp)]? {
         guard let urls = try? FileManager.default.contentsOfDirectory(
-            at:folder,includingPropertiesForKeys:[.creationDateKey],options:[.skipsHiddenFiles]) else { return nil }
-        return urls.sorted { creationDate($0) < creationDate($1) }
-    }
-
-    private func creationDate(_ url: URL) -> Date {
-        (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+            at:folder,includingPropertiesForKeys:[],options:[.skipsHiddenFiles]) else { return nil }
+        return urls.compactMap { url -> (URL,FileStamp)? in
+            guard Self.imageExtensions.contains(url.pathExtension.lowercased()) || acceptsRecordings && isRecording(url),
+                  let stamp = FileStamp(url) else { return nil }
+            return (url,stamp)
+        }.sorted { $0.1.created < $1.1.created }
     }
 
     private func isCandidate(_ url: URL) -> Bool {
-        guard !ShotStorage.isManaged(url), !ShotStorage.isLocalClipboardFile(url) else { return false }
+        guard !ShotStorage.isManaged(url), !OriginalRecovery.excluded(url) else { return false }
         if isRecording(url) { return acceptsRecordings }
         guard Self.imageExtensions.contains(url.pathExtension.lowercased()) else { return false }
         return onlyTaggedScreenshots ? Self.isScreenCapture(url) : true

@@ -216,9 +216,17 @@ struct CaptureSettingsView: View {
                 Text("自动收集的剪贴板图片只进入本机收纳栏。手动拖入、粘贴到资料库或普通截图时，按同步设置处理。")
                     .font(.caption).foregroundStyle(.secondary)
                 Button("添加监听文件夹…") { CaptureSettings.shared.onFolder?() }
+                    .disabled(AppDelegate.extraFolders.count >= AppDelegate.maxExtraFolders)
+                Text("所选文件夹里的新图片会加入资料库并沿用同步设置。停止监听会保留已有图片。")
+                    .font(.caption).foregroundStyle(.secondary)
+                ForEach(model.unavailableFolders.sorted { $0.path < $1.path },id:\.path) { folder in
+                    Label("暂时无法访问「" + folder.lastPathComponent + "」，正在重连。请检查磁盘和文件夹权限。",systemImage:"externaldrive.badge.exclamationmark")
+                        .foregroundStyle(.orange).font(.callout).help(folder.path)
+                }
                 ForEach(AppDelegate.extraFolders, id: \.path) { url in
                     HStack {
-                        Text(url.lastPathComponent)
+                        Text(url.lastPathComponent).help(url.path)
+                        Spacer()
                         Button("停止监听") {
                             AppDelegate.extraFolders.removeAll { $0 == url }; CaptureSettings.shared.onApply?()
                             settingsMessage = "已停止监听 \(url.lastPathComponent)"
@@ -241,6 +249,18 @@ struct CaptureSettingsView: View {
             }
             }
             Button("应用设置") {
+                if model.page == 2 {
+                    do {
+                        if startup && SMAppService.mainApp.status != .enabled { try SMAppService.mainApp.register() }
+                        if !startup && SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() }
+                        settingsMessage = SMAppService.mainApp.status == .requiresApproval ?
+                            "请在系统设置的登录项里允许爪爪" : "设置已应用"
+                    } catch {
+                        startup = SMAppService.mainApp.status == .enabled
+                        settingsMessage = "未能修改登录启动设置 · " + error.localizedDescription
+                    }
+                    return
+                }
                 Inbox.isEnabled = inbox; ClipboardWatcher.isEnabled = clipboard
                 AppDelegate.opensFromMenuBar = hover; AppDelegate.peeksAtNew = peek
                 FullScreen.showLineOver = fullscreen
@@ -248,13 +268,10 @@ struct CaptureSettingsView: View {
                 Layout.size = Layout.Size(rawValue: size) ?? .medium
                 Line.keepOnLine = keep == 0 ? nil : keep
                 CaptureSettings.shared.onApply?()
-                do {
-                    if startup && SMAppService.mainApp.status != .enabled { try SMAppService.mainApp.register() }
-                    if !startup && SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() }
-                    settingsMessage = "设置已应用"
-                } catch { settingsMessage = "其他设置已应用，开机启动失败：\(error.localizedDescription)" }
+                settingsMessage = "设置已应用"
             }.buttonStyle(.borderedProminent)
             Text(settingsMessage).font(.caption)
+                .onChange(of:model.page) { settingsMessage = "" }
         }.formStyle(.grouped).frame(maxHeight: .infinity)
     }
 }

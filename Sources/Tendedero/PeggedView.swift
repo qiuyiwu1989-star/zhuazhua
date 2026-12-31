@@ -16,7 +16,7 @@ struct PeggedView: View {
     private var dragging: Bool { line.draggingID == item.id }
     private var pressed: Bool { line.pressedID == item.id }
     private var record: CaptureRecord? {
-        captures.records.first { $0.source == item.url.path || $0.file == item.url.path }
+        captures.records.first(where:item.matches)
     }
 
     var body: some View {

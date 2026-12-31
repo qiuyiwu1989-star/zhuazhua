@@ -4,7 +4,8 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: macos-15
+    # Exercise the Intel runtime in CI. The release step cross-builds both slices.
+    runs-on: macos-15-intel
     timeout-minutes: 25
     env:
       ZHUA_LIVE_SYNC: "0"

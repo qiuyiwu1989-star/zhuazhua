@@ -5,7 +5,13 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class CaptureImport: ObservableObject {
-    static let shared = CaptureImport()
+    static let shared = CaptureImport(model:.shared,vault:.shared,notes:.shared)
+    private let model:WebsiteCapture
+    private let vault:VaultSync
+    private let notes:Notes
+    init(model:WebsiteCapture,vault:VaultSync,notes:Notes) {
+        self.model = model; self.vault = vault; self.notes = notes
+    }
     static let maxImageBytes = 64 * 1024 * 1024
     @Published private(set) var message: String?
     @Published var isDragging = false
@@ -23,58 +29,54 @@ final class CaptureImport: ObservableObject {
         }
     }
 
-    private func stage(_ url: URL, name: String? = nil, uploadImmediately: Bool) -> Bool {
-        let model = WebsiteCapture.shared
-        let count = model.records.count
-        guard let id = model.stage(url, name: name),
-              let record = model.records.first(where: { $0.id == id }) else {
-            report(model.message, dismissAfter: 9)
-            return false
+    private func stored(_ record:CaptureRecord, duplicate:Bool, uploadImmediately:Bool) {
+        onImported?(URL(fileURLWithPath:record.file))
+        let status = vault.description(for:record)
+        guard uploadImmediately else {
+            report(duplicate ? "已收过这张图片 · " + status : "已存本机" + (vault.automatic ? " · 等待同步" : ""))
+            return
         }
-        onImported?(URL(fileURLWithPath: record.file))
-        report(model.records.count == count ? "已收过这张图片" : "已保存到本机")
-        if uploadImmediately {
-            if record.vaultSyncedAt != nil && record.vaultError == nil {
-                report("这张图片已同步到知行档案")
-            } else {
-                report("已保存到本机 · 同步中", dismissAfter: 10)
-                let revision = feedbackRevision
-                VaultSync.shared.enqueue([id], model: model) { [weak self] success in
-                    if let self, self.feedbackRevision == revision {
-                        self.report(success ? "已同步到知行档案" : "同步待重试 · 已保存到本机", dismissAfter: success ? 5 : 9)
-                        if !success && !VaultSync.shared.connected { CaptureSettings.shared.login() }
-                    }
-                }
-            }
+        if record.remoteConflict != nil {
+            report("两端版本不同，请在同步设置中核对",dismissAfter:9)
+            return
         }
-        return true
+        if !record.requiresSync { report(status); return }
+        guard vault.connected else {
+            report("已存本机 · 请先登录或验证连接",dismissAfter:9)
+            if model === WebsiteCapture.shared { CaptureSettings.shared.showSync() }
+            return
+        }
+        report("已存本机 · 正在同步",dismissAfter:10)
+        let revision = feedbackRevision
+        vault.enqueue([record.id],model:model) { [weak self] success in
+            guard let self, self.feedbackRevision == revision else { return }
+            let latest = self.model.records.first { $0.id == record.id } ?? record
+            self.report(success ? "已同步到知行档案" : self.vault.description(for:latest),dismissAfter:success ? 5 : 9)
+        }
     }
 
     @discardableResult
-    func accept(_ data: Data, name: String = "剪贴板图片", uploadImmediately: Bool = false) -> Bool {
-        guard data.count <= Self.maxImageBytes else {
-            report("图片超过 64 MB", dismissAfter: 9)
+    func accept(_ data: Data, name: String = "剪贴板图片", uploadImmediately: Bool = false,
+                source: URL? = nil) -> Bool {
+        guard data.count <= Self.maxImageBytes else { report("图片超过 64 MB",dismissAfter:9); return false }
+        guard let image = try? ShotRaster.image(data) else {
+            report("图片不完整或无法读取，请先下载原图",dismissAfter:9)
             return false
         }
-        let bytes: Data
-        let fileExtension: String
-        if let format = Self.supportedExtension(CGImageSourceCreateWithData(data as CFData, nil)) {
-            bytes = data
-            fileExtension = format
-        } else if let image = try? ShotRaster.image(data), let png = try? ShotRaster.png(image) {
-            bytes = png
-            fileExtension = "png"
-        } else {
-            report("无法读取图片，请试试 PNG 或 JPEG", dismissAfter: 9)
-            return false
-        }
-        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(fileExtension)
         do {
-            try bytes.write(to: temporary, options: .atomic)
-            defer { try? FileManager.default.removeItem(at: temporary) }
-            return stage(temporary, name: name + "." + fileExtension, uploadImmediately: uploadImmediately)
+            let format = Self.supportedExtension(CGImageSourceCreateWithData(data as CFData,nil))
+            let bytes = try format == nil ? ShotRaster.png(image) : data
+            let ext = format ?? "png"
+            let title = source.flatMap { file -> String? in
+                guard let format, UTType(filenameExtension:file.pathExtension) == UTType(filenameExtension:format) else { return nil }
+                return file.lastPathComponent
+            } ?? (name + "." + ext)
+            let count = model.records.count
+            let row = try model.store(bytes,source:source,name:title,origin:nil,allowAutomatic:true)
+            stored(row,duplicate:count == model.records.count,uploadImmediately:uploadImmediately)
+            return true
         } catch {
-            report("没有保存成功，请重新导入", dismissAfter: 9)
+            report("本机保存失败 · " + error.localizedDescription,dismissAfter:9)
             return false
         }
     }
@@ -88,53 +90,73 @@ final class CaptureImport: ObservableObject {
 
     @discardableResult
     func file(_ url: URL, allowNotes: Bool = true, uploadImmediately: Bool = false) -> Bool {
-        guard !ShotStorage.standard.owns(url) else { report("私密截图只保存在本机"); return false }
-        if allowNotes && ["md", "txt", "markdown"].contains(url.pathExtension.lowercased()) {
-            Notes.shared.importFile(url)
-            return true
-        }
+        guard url.isFileURL else { report("请先将原图下载到本机"); return false }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-              size <= Self.maxImageBytes else {
-            report("无法读取图片，或图片超过 64 MB", dismissAfter: 9)
+        guard !OriginalRecovery.excluded(url) else { report("这项内容仅保存在本机"); return false }
+        if allowNotes && ["md","txt","markdown"].contains(url.pathExtension.lowercased()) {
+            let saved = notes.importFile(url)
+            report(saved ? "笔记已存本机" : notes.message)
+            return saved
+        }
+        guard OriginalRecovery.safeFile(url), let data = try? ShotRaster.load(url) else {
+            report("没有可读取的原图，请先下载到本机并确认不超过 64 MB",dismissAfter:9)
             return false
         }
-        if Self.supportedExtension(CGImageSourceCreateWithURL(url as CFURL, nil)) != nil {
-            return stage(url, uploadImmediately: uploadImmediately)
-        }
-        guard let data = try? Data(contentsOf: url) else {
-            report("无法读取这个图片文件", dismissAfter: 9)
-            return false
-        }
-        return accept(data, name: url.deletingPathExtension().lastPathComponent, uploadImmediately: uploadImmediately)
+        return accept(data,name:url.deletingPathExtension().lastPathComponent,uploadImmediately:uploadImmediately,source:url)
     }
 
     @discardableResult
-    func paste(_ board: NSPasteboard, imagesOnly: Bool = false, uploadImmediately: Bool = false) -> Bool {
-        if board.types?.contains(ShotClipboard.transient) == true && board.types?.contains(ShotClipboard.marker) == true {
-            report("临时截图只保留在本机剪贴板，不会加入同步列表")
+    func files(_ urls:[URL],allowNotes:Bool = true, uploadImmediately:Bool = false) -> Bool {
+        if uploadImmediately && urls.count != 1 {
+            report("双击同步一次处理一张图片")
             return false
         }
-        if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
-            if uploadImmediately && urls.count != 1 {
-                report("双击同步一次处理一张图片")
+        let before = model.records.count + notes.records.count
+        var accepted = 0
+        for url in urls {
+            if autoreleasepool(invoking:{ file(url,allowNotes:allowNotes,uploadImmediately:uploadImmediately) }) {
+                accepted += 1
+            }
+        }
+        if urls.count > 1 {
+            let new = max(0,min(accepted,model.records.count + notes.records.count - before))
+            let failed = urls.count - accepted
+            let parts = [new > 0 ? "已收下 \(new) 项" : "", accepted > new ? "\(accepted - new) 项已存在" : "",
+                         failed > 0 ? "\(failed) 项未导入" : ""].filter { !$0.isEmpty }
+            report(parts.joined(separator:" · "),dismissAfter:failed > 0 ? 9 : 5)
+        }
+        return accepted > 0
+    }
+
+    @discardableResult
+    func paste(_ board:NSPasteboard, imagesOnly:Bool = false, uploadImmediately:Bool = false) -> Bool {
+        let count = board.changeCount
+        guard !ShotClipboard.isRestricted(board) else {
+            report("临时和私密内容不会加入同步列表")
+            return false
+        }
+        let items = board.pasteboardItems ?? []
+        let types = items.flatMap(\.types)
+        if ShotClipboard.representsFile(types) {
+            guard let urls = board.readObjects(forClasses:[NSURL.self],options:[.urlReadingFileURLsOnly:true]) as? [URL],
+                  !urls.isEmpty, urls.count >= items.count, count == board.changeCount else {
+                report("只收到了文件占位信息，请先在访达中下载原图再拖入",dismissAfter:9)
                 return false
             }
-            var saved = false
-            for url in urls {
-                if file(url, allowNotes: !imagesOnly, uploadImmediately: uploadImmediately) { saved = true }
-            }
+            return files(urls,allowNotes:!imagesOnly,uploadImmediately:uploadImmediately)
+        }
+        if let bytes = ShotRaster.clipboardBytes(board), count == board.changeCount {
+            return accept(bytes,uploadImmediately:uploadImmediately)
+        }
+        if !imagesOnly, let text = ShotClipboard.plainText(board) {
+            let source = Notes.clipboardSource(board)
+            guard count == board.changeCount else { report("剪贴板已变化，请重新粘贴"); return false }
+            let saved = notes.create(text,source:source)
+            report(saved ? "文字已存本机" : notes.message)
             return saved
         }
-        if let bytes = ShotRaster.clipboardBytes(board) {
-            return accept(bytes, uploadImmediately: uploadImmediately)
-        }
-        if !imagesOnly, let text = board.string(forType: .string), !text.isEmpty {
-            Notes.shared.create(text)
-            return true
-        }
-        report(imagesOnly ? "剪贴板没有图片，请先复制图片" : "没有可导入的图片或文字")
+        report(imagesOnly ? "请先复制一张图片或选择原图文件" : "没有可导入的图片或文字")
         return false
     }
 
@@ -142,7 +164,7 @@ final class CaptureImport: ObservableObject {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.image]; panel.allowsMultipleSelection = true
         panel.begin { response in
-            if response == .OK { for url in panel.urls { self.file(url) } }
+            if response == .OK { self.files(panel.urls,allowNotes:false) }
         }
     }
 }
@@ -155,7 +177,8 @@ final class DropView: NSView {
     private static var pendingMenu: DispatchWorkItem?
     override init(frame: NSRect) {
         super.init(frame: frame)
-        registerForDraggedTypes([.fileURL, .tiff, .png, .URL, .string])
+        let promises = NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) }
+        registerForDraggedTypes([.fileURL,.URL,.string] + ShotRaster.imageTypes + promises)
     }
     required init?(coder: NSCoder) { fatalError() }
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {

@@ -186,4 +186,140 @@ import XCTest
         XCTAssertFalse(ScreenCheck.failure(unrelated) == .denied)
         XCTAssertFalse(ScreenCheck.failure(NSError(domain:SCStreamErrorDomain,code:-3802)) == .denied)
     }
+
+    func testUnresolvedFileAndConcealedPasteNeverImportAnIconOrPath() throws {
+        let (folder,board,png) = try fixture()
+        let prefs = UserDefaults(suiteName: UUID().uuidString)!
+        let model = WebsiteCapture(storage:folder,preferences:prefs,cookies:{[]})
+        let notes = Notes(directory:folder,telemetryEnabled:false)
+        let vault = VaultSync(preferences:prefs,deviceURL:folder.appendingPathComponent("unused"),cookies:{[]})
+        let input = CaptureImport(model:model,vault:vault,notes:notes)
+        for kind in ["com.apple.pasteboard.promised-file-url","org.nspasteboard.ConcealedType",
+                     "org.nspasteboard.TransientType","com.agilebits.onepassword"] {
+            let item = NSPasteboardItem()
+            item.setString("not the original",forType:.string)
+            item.setString("1",forType:.init(kind))
+            item.setData(png,forType:.tiff)
+            board.clearContents()
+            XCTAssertTrue(board.writeObjects([item]))
+            XCTAssertFalse(input.paste(board))
+            XCTAssertTrue(notes.records.isEmpty)
+            XCTAssertTrue(model.records.isEmpty)
+        }
+        let item = NSPasteboardItem()
+        item.setString(folder.appendingPathComponent("missing.jpg").absoluteString,forType:.fileURL)
+        item.setData(png,forType:.png)
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([item]))
+        XCTAssertFalse(input.paste(board))
+        XCTAssertTrue(model.records.isEmpty)
+        XCTAssertTrue(notes.records.isEmpty)
+    }
+
+    func testPastePreservesImageBytesAndNeverStoresATemporarySourcePath() throws {
+        let (folder,board,png) = try fixture()
+        let prefs = UserDefaults(suiteName: UUID().uuidString)!
+        let model = WebsiteCapture(storage:folder,preferences:prefs,cookies:{[]})
+        let vault = VaultSync(preferences:prefs,deviceURL:folder.appendingPathComponent("unused"),cookies:{[]})
+        let input = CaptureImport(model:model,vault:vault,notes:Notes(directory:folder,telemetryEnabled:false))
+        var linked:URL?
+        input.onImported = { linked = $0 }
+        board.clearContents(); board.setData(png,forType:.png)
+        XCTAssertTrue(input.paste(board,imagesOnly:true))
+        XCTAssertTrue(input.paste(board,imagesOnly:true))
+        let row = try XCTUnwrap(model.records.first)
+        XCTAssertEqual(row.file,row.source)
+        XCTAssertEqual(try row.verifiedImage(),png)
+        XCTAssertEqual(row.file,linked?.path)
+        XCTAssertEqual(model.records.count,1)
+        XCTAssertFalse(vault.busy)
+        XCTAssertTrue(input.message?.contains("已收过") == true)
+    }
+
+    func testDragBatchPreservesRealFilesOverIconPreviewAndReportsPartialResult() throws {
+        let (folder,board,png) = try fixture()
+        let prefs = UserDefaults(suiteName: UUID().uuidString)!
+        let model = WebsiteCapture(storage:folder,preferences:prefs,cookies:{[]})
+        let vault = VaultSync(preferences:prefs,deviceURL:folder.appendingPathComponent("unused"),cookies:{[]})
+        let input = CaptureImport(model:model,vault:vault,notes:Notes(directory:folder,telemetryEnabled:false))
+        let first = folder.appendingPathComponent("first.png")
+        try png.write(to:first)
+        let second = folder.appendingPathComponent("unavailable.png")
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(data:png))
+        let icon = try XCTUnwrap(bitmap.representation(using:.jpeg,properties:[:]))
+        let items = [first,second].map { url -> NSPasteboardItem in
+            let item = NSPasteboardItem()
+            item.setString(url.absoluteString,forType:.fileURL)
+            item.setData(icon,forType:.tiff)
+            return item
+        }
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects(items))
+        XCTAssertTrue(input.paste(board))
+        XCTAssertEqual(model.records.count,1)
+        XCTAssertEqual(try model.records.first?.verifiedImage(),png)
+        XCTAssertTrue(input.message?.contains("1 项未导入") == true)
+        XCTAssertFalse(vault.busy)
+    }
+
+    func testWatcherAcceptsReplacementAtSamePathOnceAndIgnoresLinks() async throws {
+        let (folder,_,png) = try fixture()
+        let fm = FileManager.default
+        try fm.createDirectory(at:folder,withIntermediateDirectories:true)
+        let fixed = folder.appendingPathComponent("shot.png")
+        let fixtureDir = folder.appendingPathComponent("old")
+        try fm.createDirectory(at:fixtureDir,withIntermediateDirectories:true)
+        let first = fixtureDir.appendingPathComponent("previous.png")
+        try png.write(to:first)
+        var arrivals:[URL] = []
+        let watcher = ScreenshotWatcher(folder:folder,anyImage:true,onNew:{ arrivals.append($0) },onChange:{})
+        watcher.start()
+        defer { watcher.stop() }
+        try await Task.sleep(for:.milliseconds(350))
+        try png.write(to:fixed,options:.atomic)
+        for _ in 0..<50 {
+            if !arrivals.isEmpty { break }
+            try await Task.sleep(for:.milliseconds(60))
+        }
+        XCTAssertEqual(arrivals.map(\.lastPathComponent),["shot.png"])
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(data:png))
+        let jpeg = try XCTUnwrap(bitmap.representation(using:.jpeg,properties:[:]))
+        try jpeg.write(to:fixed,options:.atomic)
+        try fm.createSymbolicLink(at:folder.appendingPathComponent("alias.png"),withDestinationURL:first)
+        for _ in 0..<50 {
+            if arrivals.count > 1 { break }
+            try await Task.sleep(for:.milliseconds(60))
+        }
+        try Data([1]).write(to:folder.appendingPathComponent("change.txt"))
+        try await Task.sleep(for:.milliseconds(430))
+        XCTAssertEqual(arrivals.map(\.lastPathComponent),["shot.png","shot.png"])
+    }
+
+    func testWatcherReopensRenamedFolderAndSkipsHistoricalReplacement() async throws {
+        let (folder,_,png) = try fixture()
+        let fm = FileManager.default
+        let watched = folder.appendingPathComponent("watched")
+        try fm.createDirectory(at:watched,withIntermediateDirectories:true)
+        var arrivals:[String] = []
+        let watcher = ScreenshotWatcher(folder:watched,anyImage:true,onNew:{ arrivals.append($0.lastPathComponent) },onChange:{})
+        watcher.start()
+        defer { watcher.stop() }
+        try await Task.sleep(for:.milliseconds(320))
+        try fm.moveItem(at:watched,to:folder.appendingPathComponent("disconnected"))
+        try await Task.sleep(for:.milliseconds(400))
+        try fm.createDirectory(at:watched,withIntermediateDirectories:true)
+        let old = watched.appendingPathComponent("previous.png")
+        try png.write(to:old)
+        try fm.setAttributes([.creationDate:Date(timeIntervalSince1970:1_700_000_000)],ofItemAtPath:old.path)
+        try png.write(to:watched.appendingPathComponent("after.png"))
+        for _ in 0..<80 {
+            if !arrivals.isEmpty { break }
+            try await Task.sleep(for:.milliseconds(65))
+        }
+        XCTAssertEqual(arrivals,["after.png"])
+        watcher.stop()
+        try png.write(to:watched.appendingPathComponent("after-stop.png"))
+        try await Task.sleep(for:.milliseconds(450))
+        XCTAssertEqual(arrivals,["after.png"])
+    }
 }

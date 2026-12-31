@@ -222,13 +222,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         watcher?.stop()
         safetyWatcher?.stop()
         safetyWatcher = nil
-        watcher = ScreenshotWatcher(
+        WebsiteCapture.shared.unavailableFolders = []
+        let primary = ScreenshotWatcher.screenshotFolder()
+        watcher = ScreenshotWatcher(folder:primary,
+            onAvailability: { ok in WebsiteCapture.shared.reportFolder(primary,available:ok) },
             onNew: { [weak self] url in self?.hangCapture(url) },
             onChange: { [weak self] in self?.line.prune() })
         watcher.start()
         if Inbox.isEnabled, watcher.folder.standardizedFileURL != ScreenshotWatcher.desktop.standardizedFileURL {
             let safety = ScreenshotWatcher(
                 folder: ScreenshotWatcher.desktop,
+                onAvailability: { ok in WebsiteCapture.shared.reportFolder(ScreenshotWatcher.desktop,available:ok) },
                 onNew: { [weak self] url in
                     log.notice("Screenshot landed on the Desktop despite inbox mode: \(url.lastPathComponent, privacy: .public)")
                     self?.hangCapture(url)
@@ -244,6 +248,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for folder in Self.extraFolders {
             let extra = ScreenshotWatcher(
                 folder: folder, anyImage: true,
+                onAvailability: { ok in WebsiteCapture.shared.reportFolder(folder,available:ok) },
                 onNew: { [weak self] url in self?.hangCapture(url) },
                 onChange: { [weak self] in self?.line.prune() })
             extra.start()
@@ -255,18 +260,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// folder, few enough that screenshots still have room on the line.
     static let maxExtraFolders = 3
 
-    /// The folders from "Also watch folders" that still exist. New images in
-    /// them hang like screenshots; taking one down leaves the file there.
+    /// Preserve the selected folders across unplugged disks and temporary errors.
+    /// Reading preferences must not synchronously touch disconnected volumes.
     static var extraFolders: [URL] {
         get {
             let paths = UserDefaults.standard.stringArray(forKey: "extraFolders") ?? []
-            return paths.compactMap { path in
-                var isDir: ObjCBool = false
-                guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { return nil }
-                return URL(fileURLWithPath: path, isDirectory: true)
-            }
+            return paths.filter { $0.hasPrefix("/") }.map { URL(fileURLWithPath:$0,isDirectory:true) }
         }
-        set { UserDefaults.standard.set(newValue.map(\.path), forKey: "extraFolders") }
+        set {
+            UserDefaults.standard.set(newValue.map(\.path), forKey:"extraFolders")
+            WebsiteCapture.shared.objectWillChange.send()
+        }
     }
 
     private func chooseExtraFolder() {
@@ -275,10 +279,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.prompt = L("Watch")
-        panel.message = L("New images saved to this folder will hang on the line.")
+        panel.message = "仅收集此文件夹之后新增的图片。图片会进入资料库，沿用当前同步设置。"
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let url = panel.url, Self.extraFolders.count < Self.maxExtraFolders,
               !Self.extraFolders.contains(where: { $0.standardizedFileURL == url.standardizedFileURL }) else { return }
+        guard !ShotStorage.isManaged(url), !OriginalRecovery.excluded(url),
+              url.standardizedFileURL.path != Inbox.folder.standardizedFileURL.path else {
+            HighlightUI.shared.notice("请选择资料库和私密截图之外的文件夹"); return
+        }
         Self.extraFolders.append(url)
         startWatcher()
     }

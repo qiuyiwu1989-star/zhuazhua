@@ -10,6 +10,11 @@ struct Pegged: Identifiable, Equatable {
     let id = UUID()
     let url: URL
     var thumb: NSImage
+    var recordID: String?
+    func matches(_ record:CaptureRecord) -> Bool {
+        if let recordID { return record.id == recordID }
+        return record.source == url.path || record.file == url.path
+    }
     /// Every photo hangs a little crooked, like on a real line.
     let tilt = Double.random(in: -2.5...2.5)
     var falling = false
@@ -77,22 +82,50 @@ final class Line: ObservableObject {
 
     @discardableResult
     func hang(_ url: URL, quietly: Bool = false, flying: Bool = false, archived: Bool = false) -> UUID? {
-        guard !ShotStorage.standard.owns(url), !items.contains(where: { $0.url == url && !$0.falling }),
-              let thumb = makeThumbnail(url) else { return nil }
-        var item = Pegged(url: url, thumb: thumb)
-        item.flying = flying
-        items.append(item)
+        guard !ShotStorage.standard.owns(url) else { return nil }
+        let existing = items.firstIndex { $0.url == url && !$0.falling }
+        var recordID: String?
         if !archived && !isRecording(url) && !ShotStorage.isLocalClipboardFile(url) {
             let captures = WebsiteCapture.shared
+            let prior = existing.flatMap { index in captures.records.first { items[index].matches($0) } }
             let system = ScreenshotWatcher.isScreenCapture(url)
             let origin: ShotOrigin? = system ? ShotOrigin(kind:nil,app:nil,captured:(try? url.resourceValues(forKeys:[.creationDateKey]).creationDate) ?? Date()) : nil
-            let saved = captures.stage(url,origin:origin) != nil
-            if !quietly, saved, system, ShotPreferences.copySystem { ShotClipboard.copySystemFile(url) }
-            if !quietly {
-                CaptureImport.shared.report(saved ? "已保存到本机" : "未收进图库 · 原文件仍在",
-                                            dismissAfter: saved ? 5 : 9)
+            let savedID = captures.stage(url,origin:origin)
+            recordID = savedID
+            if let existing {
+                // A screenshot utility can replace the same file repeatedly.
+                // Detach the older card from that path before displaying the new one.
+                guard savedID != prior?.id || savedID == nil else { return nil }
+                if let prior, prior.originalAvailable, prior.file != url.path,
+                   !items.contains(where:{ !$0.falling && $0.url.path == prior.file }) {
+                    hitRects[items[existing].id] = nil
+                    items[existing] = Pegged(url:URL(fileURLWithPath:prior.file),thumb:items[existing].thumb,recordID:prior.id)
+                } else {
+                    hitRects[items[existing].id] = nil
+                    items.remove(at:existing)
+                }
+                save()
             }
-        }
+            if let savedID, let record = captures.records.first(where:{ $0.id == savedID }),
+               let active = items.firstIndex(where:{ !$0.falling && $0.matches(record) }) {
+                // A previously collected image may be delivered again under a new name.
+                hitRects[items[active].id] = nil
+                let card = items.remove(at:active)
+                items.append(card)
+                scroll = 0; save()
+                if !quietly { CaptureImport.shared.report("已收过这张图片") }
+                return nil
+            }
+            if !quietly, savedID != nil, system, ShotPreferences.copySystem { ShotClipboard.copySystemFile(url) }
+            if !quietly {
+                CaptureImport.shared.report(savedID != nil ? "已保存到本机" : "未收进图库 · 原文件仍在",
+                                            dismissAfter: savedID != nil ? 5 : 9)
+            }
+        } else if existing != nil { return nil }
+        guard let thumb = makeThumbnail(url) else { return nil }
+        var item = Pegged(url:url,thumb:thumb,recordID:recordID)
+        item.flying = flying
+        items.append(item)
         scroll = 0
         // A full line lets the oldest photo fall off the far end. Only one: a
         // line hung on a wider screen keeps its length here instead of losing
@@ -227,7 +260,7 @@ final class Line: ObservableObject {
     func orderByCollectionDate() {
         let records = WebsiteCapture.shared.records
         var dates: [String: Date] = [:]
-        for record in records { dates[record.file] = record.created; dates[record.source] = record.created }
+        for record in records.reversed() { dates[record.file] = record.created; dates[record.source] = record.created }
         items.sort { (dates[$0.url.path] ?? .distantPast) < (dates[$1.url.path] ?? .distantPast) }
         scroll = 0
         save()
@@ -329,8 +362,11 @@ final class Line: ObservableObject {
     // MARK: Persistence
 
     private func save() {
-        let paths = items.filter { !$0.falling }.map(\.url.path)
-        UserDefaults.standard.set(paths, forKey: storeKey)
+        let live = items.filter { !$0.falling }
+        var links = [String:String]()
+        for item in live { links[item.url.path] = item.recordID }
+        UserDefaults.standard.set(links,forKey:"peggedRecordIDs")
+        UserDefaults.standard.set(live.map(\.url.path),forKey:storeKey)
     }
 
     /// Everything comes back as it was. This runs before the line knows its
@@ -338,10 +374,16 @@ final class Line: ObservableObject {
     /// `hang` would let photos fall off a wide screen's line at every launch.
     private func restore() {
         let paths = UserDefaults.standard.stringArray(forKey: storeKey) ?? []
-        for path in paths where FileManager.default.fileExists(atPath: path) {
-            let url = URL(fileURLWithPath: path)
-            guard !ShotStorage.standard.owns(url), !items.contains(where: { $0.url == url }), let thumb = makeThumbnail(url) else { continue }
-            items.append(Pegged(url: url, thumb: thumb))
+        let links = UserDefaults.standard.dictionary(forKey:"peggedRecordIDs") as? [String:String] ?? [:]
+        for path in paths {
+            let record = links[path].flatMap { id in WebsiteCapture.shared.records.first { $0.id == id } }
+            var url = URL(fileURLWithPath:path)
+            if let record, record.originalAvailable, !FileManager.default.fileExists(atPath:path) {
+                url = URL(fileURLWithPath:record.file)
+            }
+            guard FileManager.default.fileExists(atPath:url.path), !ShotStorage.standard.owns(url),
+                  !items.contains(where:{ $0.url == url }), let thumb = makeThumbnail(url) else { continue }
+            items.append(Pegged(url:url,thumb:thumb,recordID:record?.id))
         }
     }
 

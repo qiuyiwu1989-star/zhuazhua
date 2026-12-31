@@ -78,7 +78,7 @@ final class CaptureShortcuts: ObservableObject {
                      .pinToggle: { ShotPins.shared.toggle() },
                      .collection: { CaptureDrawer.shared.show() },
                      .settings: { CaptureSettings.shared.show() },
-                     .note: { Notes.shared.create() }]
+                     .note: { _ = Notes.shared.create() }]
         if localMonitor == nil {
             localMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 let handled = MainActor.assumeIsolated {

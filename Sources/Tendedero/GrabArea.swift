@@ -47,7 +47,7 @@ struct GrabArea: NSViewRepresentable {
             let menu = NSMenu()
             // Items say themselves whether they can be used.
             menu.autoenablesItems = false
-            if let record = WebsiteCapture.shared.records.first(where:{ $0.source == item.url.path || $0.file == item.url.path }) {
+            if let record = WebsiteCapture.shared.records.first(where:item.matches) {
                 let state = VaultSync.shared.syncState(for:record)
                 let status = ClosureMenuItem(VaultSync.shared.description(for:record)) { CaptureSettings.shared.show(collection:true,recordID:record.id) }
                 menu.addItem(status)
@@ -58,10 +58,24 @@ struct GrabArea: NSViewRepresentable {
                     })
                 }
             }
-            menu.addItem(ClosureMenuItem("保存到网站工作区…") {
-                let recordID = WebsiteCapture.shared.stage(item.url)
-                CaptureSettings.shared.show(collection: true, recordID: recordID)
-            })
+            if ShotStorage.isLocalClipboardFile(item.url) {
+                menu.addItem(ClosureMenuItem("剪贴板暂存 · 仅在本机") {})
+                menu.addItem(ClosureMenuItem("加入资料库（沿用同步设置）") {
+                    guard let bytes = try? ShotRaster.load(item.url) else {
+                        CaptureImport.shared.report("暂存图片已不可用")
+                        return
+                    }
+                    if CaptureImport.shared.accept(bytes) { line.discard(id,quietly:true) }
+                })
+            } else if !isRecording {
+                menu.addItem(ClosureMenuItem("保存到网站工作区…") {
+                    let model = WebsiteCapture.shared
+                    guard let recordID = model.stage(item.url) else {
+                        CaptureImport.shared.report(model.message,dismissAfter:9); return
+                    }
+                    CaptureSettings.shared.show(collection:true,recordID:recordID)
+                })
+            }
             menu.addItem(.separator())
             menu.addItem(ClosureMenuItem(L("Copy")) { line.copy(id) })
             menu.addItem(ClosureMenuItem(L("Open")) { line.open(id) })

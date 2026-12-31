@@ -71,6 +71,10 @@ final class WebsiteCapture: ObservableObject {
     @Published var selection: String?
     @Published var recordFilter: CaptureFilter = .all
     @Published var recordSearch = ""
+    @Published var unavailableFolders = Set<URL>()
+    func reportFolder(_ folder:URL,available:Bool) {
+        if available { unavailableFolders.remove(folder) } else { unavailableFolders.insert(folder) }
+    }
     @Published var pictureDrafts: [String: PictureDraft] = [:]
     @Published var selectedFolder: String {
         didSet { preferences.set(selectedFolder, forKey: "captureFolder") }
