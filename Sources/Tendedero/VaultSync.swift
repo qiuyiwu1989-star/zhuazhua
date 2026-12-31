@@ -66,6 +66,53 @@ final class VaultSync: ObservableObject {
     @Published private(set) var deviceVerified = false
     @Published private(set) var needsLogin = false
     @Published private(set) var libraryVerified = false
+    @Published private(set) var accountName:String?
+    @Published private(set) var verifyingAccess = false
+    @Published private(set) var accessIssue:String?
+    @Published private(set) var accessCheckedAt:Date?
+    var validating:Bool { connecting || verifyingAccess }
+    private func clearSessionDetails() {
+        accountName = nil
+        libraryVerified = false
+        accessCheckedAt = nil
+        accessIssue = nil
+    }
+    func refreshAccount(_ images:WebsiteCapture) async {
+        guard let verified = websiteSession, sessionConnected else { return }
+        let revision = authRevision
+        let name = await images.signedInAccount()
+        let current = try? Self.identity(await cookieSource())
+        guard revision == authRevision, sessionConnected, verified == websiteSession else { return }
+        guard current == verified else {
+            invalidateWebsite("登录会话已变更，请重新验证个人库连接")
+            return
+        }
+        accountName = name
+    }
+    func startVerification() -> Bool {
+        guard !verifyingAccess else { return false }
+        verifyingAccess = true
+        accessIssue = nil
+        return true
+    }
+    func finishVerification() { verifyingAccess = false }
+    func libraryUnavailable(_ reason:String) {
+        libraryVerified = false
+        accessCheckedAt = nil
+        accessIssue = reason
+    }
+    func didSignOut() {
+        automatic = false
+        invalidateWebsite("已退出爪爪内的网站登录，资料仍在本机")
+        libraryStatus = "已暂停跨设备同步"
+        libraryIssue = nil
+        lastChecked = nil
+        differences = []
+        reviewNotice = nil
+        reviewBackup = nil
+        downloadFailures = 0
+        remainingChanges = 0
+    }
     private var sessionRetry = ImageRetrySchedule()
     // A website session can change in the WebKit window while queues are active.
     // Bind the successful check to that session in memory, never to a saved password.
@@ -105,8 +152,9 @@ final class VaultSync: ObservableObject {
     var hasDeviceCredential: Bool { FileManager.default.fileExists(atPath:deviceURL.path) }
     var connected: Bool { sessionConnected || (deviceVerified && hasDeviceCredential) }
     var connectionTitle: String {
-        if connecting { return "正在验证连接…" }
+        if validating { return "正在验证连接…" }
         if sessionConnected {
+            if accessIssue != nil { return "已登录，个人库验证未完成" }
             if libraryIssue != nil && automatic { return "已登录，资料库核对未完成" }
             return libraryVerified ? "个人库已连接" : "已登录网站，收件箱已验证"
         }
@@ -117,6 +165,8 @@ final class VaultSync: ObservableObject {
     func didVerifyLibrary() {
         guard sessionConnected else { return }
         libraryVerified = true
+        accessCheckedAt = Date()
+        accessIssue = nil
         needsLogin = false
     }
     func invalidateWebsite(_ reason:String) {
@@ -124,7 +174,7 @@ final class VaultSync: ObservableObject {
         automaticRevision += 1
         websiteSession = nil
         sessionConnected = false
-        libraryVerified = false
+        clearSessionDetails()
         needsLogin = true
         connectionMessage = reason
         sessionRetry.failed("session")
@@ -170,14 +220,15 @@ final class VaultSync: ObservableObject {
             let (data, response) = try await session.data(for: request)
             guard revision == authRevision else { return sessionConnected }
             if Self.authorizationRejected(response) {
-                invalidateWebsite("本机登录已过期或无权限，请在爪爪内重新登录")
+                invalidateWebsite(Self.rejectionMessage(response))
                 return false
             }
             try validateConnection(data, response)
             let identity = try Self.identity(cookies)
             if let previous = websiteSession, previous != identity {
                 automaticRevision += 1
-                libraryVerified = false
+                authRevision += 1
+                clearSessionDetails()
             }
             websiteSession = identity
             sessionConnected = true
@@ -193,7 +244,7 @@ final class VaultSync: ObservableObject {
                 websiteSession = nil
                 automaticRevision += 1
                 sessionConnected = false
-                libraryVerified = false
+                clearSessionDetails()
                 needsLogin = false
                 connectionMessage = "暂时无法验证连接 · " + error.localizedDescription
             }
@@ -235,12 +286,18 @@ final class VaultSync: ObservableObject {
     static func authorizationRejected(_ response:URLResponse) -> Bool {
         [301,302,303,307,308,401,403].contains((response as? HTTPURLResponse)?.statusCode ?? 0)
     }
+    private static func rejectionMessage(_ response:URLResponse) -> String {
+        if (response as? HTTPURLResponse)?.statusCode == 403 {
+            return "当前账号没有访问权限，请使用获授权的账号登录"
+        }
+        return "网站登录已过期，请在爪爪内重新登录"
+    }
     func checkAuthorization(_ response: URLResponse, request:URLRequest) throws {
         guard Self.authorizationRejected(response) else { return }
         if request.value(forHTTPHeaderField:"Authorization") != nil {
             deviceVerified = false
             connectionMessage = "旧连接已失效，请重新验证或登录网站"
-        } else { invalidateWebsite("登录已过期或无权限，请重新登录") }
+        } else { invalidateWebsite(Self.rejectionMessage(response)) }
         throw CaptureFailure(message:connectionMessage)
     }
     @Published var connecting = false

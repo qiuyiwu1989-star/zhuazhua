@@ -3,6 +3,31 @@ import ScreenCaptureKit
 import XCTest
 @testable import Tendedero
 
+@MainActor
+private final class ImageDeliveryFixture:PromisedImageSource {
+    var fileTypes = ["public.png"]
+    var fileNames:[String] = []
+    var folder:URL?
+    var files:[(String,Data?)]
+    var expired = false
+    init(_ files:[(String,Data?)]) { self.files = files }
+    func receive(in folder:URL,queue:OperationQueue,reader:@escaping @Sendable (URL,Error?) -> Void) {
+        self.folder = folder
+        guard !expired else { return }
+        fileNames = files.map { $0.0 }
+        for (name,bytes) in files {
+            queue.addOperation {
+                let url = folder.appendingPathComponent(name)
+                do {
+                    guard let bytes else { throw URLError(.cancelled) }
+                    try bytes.write(to:url)
+                    reader(url,nil)
+                } catch { reader(url,error) }
+            }
+        }
+    }
+}
+
 /// Spec 002. Every image is synthetic and every pasteboard has its own name.
 @MainActor final class ShotStorageTests: XCTestCase {
     func fixture() throws -> (URL, NSPasteboard, Data) {
@@ -354,5 +379,59 @@ import XCTest
         XCTAssertTrue(permission.preflightDiffers)
         permission.record(.verified)
         XCTAssertFalse(permission.preflightDiffers)
+    }
+
+    func testPromisedFileBatchKeepsOriginalBytesAndNeverArchivesTheStagingURL() async throws {
+        let (folder,_,png) = try fixture()
+        let prefs = UserDefaults(suiteName: UUID().uuidString)!
+        let model = WebsiteCapture(storage:folder,preferences:prefs,cookies:{[]})
+        let input = CaptureImport(model:model,vault:VaultSync(preferences:prefs,deviceURL:folder.appendingPathComponent("none"),cookies:{[]}),
+                                notes:Notes(directory:folder,telemetryEnabled:false))
+        let provider = ImageDeliveryFixture([("原图.png",png),("另存.png",png),("错误.png",Data([1,2,3])),("取消.png",nil)])
+        XCTAssertTrue(input.receive([provider]))
+        let staging = try XCTUnwrap(provider.folder)
+        XCTAssertTrue(staging.lastPathComponent.hasPrefix(".incoming-"))
+        for _ in 0..<200 where FileManager.default.fileExists(atPath:staging.path) {
+            try await Task.sleep(for:.milliseconds(10))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath:staging.path))
+        XCTAssertEqual(model.records.count,1)
+        let record = try XCTUnwrap(model.records.first)
+        XCTAssertEqual(try record.verifiedImage(),png)
+        XCTAssertEqual(record.source,record.file)
+        XCTAssertFalse(record.file.contains(".incoming-"))
+        XCTAssertTrue(input.message?.contains("2 张未收到") == true)
+        XCTAssertEqual(WebsiteCapture(storage:folder,preferences:prefs,cookies:{[]}).records,[record])
+    }
+
+    func testPromisedFileCleanupAndIsolation() async throws {
+        let (root,_,png) = try fixture()
+        let prefs = UserDefaults(suiteName: UUID().uuidString)!
+        let model = WebsiteCapture(storage:root,preferences:prefs,cookies:{[]})
+        let input = CaptureImport(model:model,vault:VaultSync(preferences:prefs,deviceURL:root.appendingPathComponent("none"),cookies:{[]}),
+                                notes:Notes(directory:root,telemetryEnabled:false))
+        let provider = ImageDeliveryFixture([])
+        provider.fileTypes = ["public.plain-text"]
+        XCTAssertFalse(input.receive([provider]))
+        XCTAssertNil(provider.folder)
+        provider.fileTypes = ["public.jpeg"]
+        provider.expired = true
+        XCTAssertTrue(input.receive([provider],timeout:.milliseconds(45)))
+        let temporary = try XCTUnwrap(provider.folder)
+        for _ in 0..<120 where FileManager.default.fileExists(atPath:temporary.path) { try await Task.sleep(for:.milliseconds(10)) }
+        XCTAssertTrue(model.records.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath:temporary.path))
+        let staging = try PromisedImageFolder(in:root)
+        let outside = root.appendingPathComponent("alone.png")
+        try png.write(to:outside)
+        XCTAssertThrowsError(try staging.read(outside))
+        let direct = staging.url.appendingPathComponent("link.png")
+        try FileManager.default.createSymbolicLink(at:direct,withDestinationURL:outside)
+        XCTAssertThrowsError(try staging.read(direct))
+        let hard = staging.url.appendingPathComponent("hard.png")
+        try FileManager.default.linkItem(at:outside,to:hard)
+        XCTAssertThrowsError(try staging.read(hard))
+        staging.remove()
+        XCTAssertEqual(try Data(contentsOf:outside),png)
     }
 }

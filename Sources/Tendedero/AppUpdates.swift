@@ -9,11 +9,12 @@ struct AppRelease: Decodable {
     let draft: Bool
     let prerelease: Bool
     let assets: [Asset]
-    var version: String { String(tag_name.drop(while: { $0 == "v" })) }
+    var version: String { tag_name.hasPrefix("v") ? String(tag_name.dropFirst()) : tag_name }
     static func components(_ value: String) -> [Int]? {
         let parts = value.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 3 else { return nil }
-        guard parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } }) else { return nil }
+        guard parts.allSatisfy({ !$0.isEmpty && ($0 == "0" || $0.first != "0") &&
+            $0.allSatisfy { $0.isASCII && $0.isNumber } }) else { return nil }
         let numbers = parts.compactMap { Int($0) }
         return numbers.count == 3 && numbers.allSatisfy { $0 >= 0 } ? numbers : nil
     }
@@ -27,12 +28,23 @@ struct AppRelease: Decodable {
         return b.lexicographicallyPrecedes(a)
     }
     var downloadURL: URL? {
-        guard Self.components(version) != nil,
+        guard !draft, Self.components(version) != nil,
               let asset = assets.first(where: { $0.name == "ZhuaZhua-\(version)-macOS.zip" }),
-              let url = URL(string: asset.browser_download_url),
-              url.scheme == "https", url.host == "github.com",
-              url.path == "/qiuyiwu1989-star/zhuazhua/releases/download/\(tag_name)/\(asset.name)" else { return nil }
-        return url
+              asset.browser_download_url == "https://github.com/qiuyiwu1989-star/zhuazhua/releases/download/\(tag_name)/\(asset.name)"
+              else { return nil }
+        return URL(string:asset.browser_download_url)
+    }
+
+    func status(installed:String) -> String {
+        let label = prerelease ? "预览版" : "发布版"
+        guard let local = Self.installedComponents(installed), let remote = Self.components(version) else {
+            return "无法识别版本号，请手动核对"
+        }
+        if local.lexicographicallyPrecedes(remote) { return "发现 \(version) \(label)" }
+        if remote.lexicographicallyPrecedes(local) {
+            return "本机 \(installed) 高于 GitHub \(label) \(version)，无需降级"
+        }
+        return "已是最新\(label) \(version)"
     }
 }
 
@@ -71,20 +83,19 @@ final class AppUpdates: ObservableObject {
             var request = URLRequest(url: URL(string: "https://api.github.com/repos/qiuyiwu1989-star/zhuazhua/releases?per_page=30")!, timeoutInterval: 15)
             request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
             request.setValue("ZhuaZhua-UpdateCheck", forHTTPHeaderField: "User-Agent")
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.httpCookieStorage = nil
+            configuration.urlCredentialStorage = nil
+            let session = URLSession(configuration:configuration,delegate:CaptureRedirects(),delegateQueue:nil)
+            defer { session.finishTasksAndInvalidate() }
+            let (data, response) = try await session.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw CaptureFailure(message: "更新服务暂不可用，请稍后重试") }
             let releases = try JSONDecoder().decode([AppRelease].self, from: data)
                 .filter { !$0.draft && $0.downloadURL != nil }
                 .sorted { AppRelease.newer($0.version, than: $1.version) }
             guard let latest = releases.first else { throw CaptureFailure(message: "暂未找到可下载的版本") }
             available = AppRelease.newer(latest.version, than: currentVersion) ? latest : nil
-            if available != nil {
-                message = "发现 \(latest.version)\(latest.prerelease ? " 预览版" : "")"
-            } else if currentVersion.hasSuffix("-local") {
-                message = "本机 \(currentVersion) · 发布版 \(latest.version)，无需更新"
-            } else {
-                message = "当前已是最新版本 \(currentVersion)"
-            }
+            message = latest.status(installed:currentVersion)
         } catch { message = "检查未完成：" + error.localizedDescription }
     }
 }
@@ -102,8 +113,8 @@ struct AppUpdateSettings: View {
             }
             if let release = updates.available, let url = release.downloadURL {
                 Link("下载 \(release.version)", destination: url)
-                DisclosureGroup("更新说明") { Text(release.body ?? "请查看 GitHub 版本记录").font(.callout).textSelection(.enabled) }
-                Text("下载完成后退出爪爪，用新应用替换旧应用；本地资料与设置保留。").font(.caption).foregroundStyle(.secondary)
+                DisclosureGroup("更新说明") { Text(verbatim:release.body ?? "请查看 GitHub 版本记录").font(.callout).textSelection(.enabled) }
+                Text("升级前请先备份资料库。退出爪爪后替换应用，重新打开并检测截屏权限。").font(.caption).foregroundStyle(.secondary)
             }
         }
     }

@@ -9,7 +9,7 @@ objects=()
 for f in "$bin"/Tendedero.build/*.swift.o; do
   [[ "$f" == */main.swift.o ]] || objects+=("$f")
 done
-swiftc -target "$(uname -m)-apple-macosx14.0" -parse-as-library -I "$bin/Modules" scripts/qa/StudioSmoke.swift "${objects[@]}" -o "$bin/check-studio"
+swiftc -target "$(uname -m)-apple-macosx14.0" -parse-as-library -I "$bin/Modules" scripts/qa/StudioSmoke.swift scripts/qa/LoginSmoke.swift "${objects[@]}" -o "$bin/check-studio"
 directory=$(mktemp -d "$PWD/.build/studio-qa.XXXXXXXX")
 trap 'rm -rf "$directory"' EXIT
 mkdir -p "$directory/Library/Preferences" "$directory/tmp"

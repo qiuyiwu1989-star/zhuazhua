@@ -20,7 +20,7 @@ import XCTest
         config.httpCookieStorage = nil; config.urlCache = nil
         config.protocolClasses = [StubProtocol.self]
         let session = URLSession(configuration:config)
-        let auth = HTTPCookie(properties:[.domain:"qiuyiwu.com",.path:"/",.name:"session",.value:"synthetic",.secure:"TRUE"])!
+        let auth = HTTPCookie(properties:[.domain:"qiuyiwu.com",.path:"/",.name:"qy_session",.value:"synthetic",.secure:"TRUE"])!
         let vault = VaultSync(preferences:prefs,session:session,deviceURL:root.appendingPathComponent("fake-token"),cookies:{ [auth] })
         let model = WebsiteCapture(storage:root,preferences:prefs,session:session,cookies:{ [auth] })
         addTeardownBlock {
@@ -88,7 +88,7 @@ import XCTest
         var count = 0
         StubProtocol.handler = { request in
             guard request.httpMethod == "POST", request.url?.path == "/api/zhuazhua/captures",
-                  request.value(forHTTPHeaderField:"Cookie") == "session=synthetic" else { throw URLError(.badURL) }
+                  request.value(forHTTPHeaderField:"Cookie") == "qy_session=synthetic" else { throw URLError(.badURL) }
             count += 1
             if count == 1 { throw URLError(.notConnectedToInternet) }
             return (200,["ok":true,"storage":"cos","digest":digest,"modifiedAt":"2026-10-12T10:00:02.000Z"])
@@ -341,7 +341,7 @@ import XCTest
         try Data("fixture-device".utf8).write(to:token)
         StubProtocol.handler = { req in
             if req.value(forHTTPHeaderField:"Authorization") == "Bearer fixture-device" ||
-               req.value(forHTTPHeaderField:"Cookie") == "session=synthetic" { return (200,["days":7,"items":[]]) }
+               req.value(forHTTPHeaderField:"Cookie") == "qy_session=synthetic" { return (200,["days":7,"items":[]]) }
             return (401,[:])
         }
         f.vault.checkConnection()
@@ -357,7 +357,7 @@ import XCTest
         XCTAssertTrue(f.vault.sessionConnected)
         let session = try await f.vault.authorizedRequest(url)
         XCTAssertNil(session.value(forHTTPHeaderField:"Authorization"))
-        XCTAssertEqual(session.value(forHTTPHeaderField:"Cookie"),"session=synthetic")
+        XCTAssertEqual(session.value(forHTTPHeaderField:"Cookie"),"qy_session=synthetic")
         XCTAssertFalse(f.vault.libraryVerified)
         f.vault.didVerifyLibrary()
         XCTAssertTrue(f.vault.libraryVerified)
@@ -375,7 +375,7 @@ import XCTest
         config.protocolClasses = [StubProtocol.self]
         let session = URLSession(configuration:config)
         defer { session.invalidateAndCancel() }
-        let cookie = HTTPCookie(properties:[.domain:"qiuyiwu.com",.path:"/",.name:"session",.value:"synthetic"])!
+        let cookie = HTTPCookie(properties:[.domain:"qiuyiwu.com",.path:"/",.name:"qy_session",.value:"synthetic"])!
         var inProgress = false
         let vault = VaultSync(preferences:prefs,session:session,deviceURL:f.root.appendingPathComponent("fake-device"),cookies:{
             inProgress = true

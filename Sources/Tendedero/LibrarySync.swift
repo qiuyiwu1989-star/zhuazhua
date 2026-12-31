@@ -46,9 +46,9 @@ enum Merge {
     static let shared = LibrarySync(vault:.shared, images:.shared, notes:.shared,
                                     topics:.shared, quotes:.shared,
                                     directory:WebsiteCapture.directory, preferences:.standard)
-    private let vault:VaultSync
-    private let images:WebsiteCapture
-    private let notes:Notes
+    let vault:VaultSync
+    let images:WebsiteCapture
+    let notes:Notes
     private let topics:ResearchTopics
     private let quotes:HighlightLibrary
     private let dir:URL
@@ -104,6 +104,45 @@ enum Merge {
         for n in notes.records where n.deletedAt != nil { out["trash:"+n.id] = "1" }
         return out.filter { Merge.validKey($0.key) }
     }
+    /// A paused library may be checked explicitly. No local snapshot, ledger update,
+    /// merge, attachment fetch or queued write is allowed on this path.
+    @discardableResult
+    func verifyConnection() async -> Bool {
+        guard !busy, vault.startVerification() else { return false }
+        defer { vault.finishVerification() }
+        let automatic = vault.automatic
+        guard await vault.connectWebsite() else { return false }
+        let revision = vault.automaticRevision
+        await vault.refreshAccount(images)
+        guard vault.sessionConnected, vault.automaticRevision == revision,
+              automatic == vault.automatic, !Task.isCancelled else { return false }
+        if automatic {
+            await run(manual:true)
+            return vault.sessionConnected && vault.libraryVerified && vault.libraryIssue == nil
+        }
+        do {
+            let url = URL(string:"https://qiuyiwu.com/api/zhuazhua/library")!
+            var request = try await vault.authorizedRequest(url,websiteOnly:true)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.timeoutInterval = 20
+            guard vault.automaticRevision == revision, vault.sessionConnected else { return false }
+            let (bytes,response) = try await session.data(for:request)
+            guard vault.automaticRevision == revision, vault.sessionConnected, !Task.isCancelled else { return false }
+            try vault.checkAuthorization(response,request:request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                throw CaptureFailure(message:"个人库暂时不可用，请稍后重新验证")
+            }
+            _ = try decodeLibrary(bytes)
+            vault.didVerifyLibrary()
+            return true
+        } catch {
+            if vault.automaticRevision == revision, vault.sessionConnected {
+                vault.libraryUnavailable("暂时无法验证个人库 · " + error.localizedDescription)
+            }
+            return false
+        }
+    }
+
     private func fetch(_ path:String, body:Data? = nil) async throws -> Data {
         guard vault.allowsAutomatic(activeRevision), vault.sessionConnected else { throw CancellationError() }
         var req = try await vault.authorizedRequest(URL(string:"https://qiuyiwu.com/api/zhuazhua/"+path)!, websiteOnly:true)
@@ -126,12 +165,16 @@ enum Merge {
     }
     private func exchange(_ changes:[String:Revision]) async throws -> RemoteLibrary {
         let bytes = try await fetch("library",body:changes.isEmpty ? nil : try JSONEncoder().encode(changes))
+        let result = try decodeLibrary(bytes)
+        vault.didVerifyLibrary()
+        return result
+    }
+    private func decodeLibrary(_ bytes:Data) throws -> RemoteLibrary {
         let result = try JSONDecoder().decode(RemoteLibrary.self,from:bytes)
         guard Set(result.notes.map(\.id)).count == result.notes.count,
               Set(result.pictures.map(\.digest)).count == result.pictures.count else {
             throw CaptureFailure(message:"返回的资料标识有重复，已保留本机内容")
         }
-        vault.didVerifyLibrary()
         return result
     }
 
@@ -177,7 +220,7 @@ enum Merge {
     }
 
     func run(manual:Bool = false) async {
-        guard vault.automatic else { return }
+        guard vault.automatic, manual || !vault.verifyingAccess else { return }
         guard !busy else { if manual { requestedAgain = true }; return }
         guard manual || libraryRetry.ready("library") else { return }
         activeRevision = vault.automaticRevision

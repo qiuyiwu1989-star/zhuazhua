@@ -290,13 +290,16 @@ final class WebsiteCapture: ObservableObject {
     }
     func request(_ path: String, method: String = "GET", body: Data? = nil,
                  contentType: String = "application/json") async throws -> [String: Any] {
-        let url = Self.base.appendingPathComponent(path)
-        let cookies = await cookiesProvider()
-        let firstParty = cookies.filter {
-            ($0.domain == "qiuyiwu.com" || $0.domain == ".qiuyiwu.com") &&
-            ($0.expiresDate == nil || $0.expiresDate! > Date()) && url.path.hasPrefix($0.path)
+        let get = ["api/inside/whoami", "api/inside/mine/folders"]
+        let post = ["api/inside/mine/folders","api/inside/mine/upload","api/inside/mine/place"]
+        guard method == "GET" && get.contains(path) || method == "POST" && post.contains(path) else {
+            throw CaptureFailure(message:"工作区地址无效，已停止请求")
         }
+        let url = Self.base.appendingPathComponent(path)
+        let firstParty = CaptureAuthorization.matchingCookies(await cookiesProvider(),for:url)
+        guard !firstParty.isEmpty else { throw CaptureFailure(message:"请先在爪爪内登录网站，原件已保留") }
         var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
         if method == "GET" { req.timeoutInterval = 15 }
         req.httpMethod = method; req.httpBody = body
         req.setValue(contentType, forHTTPHeaderField: "Content-Type")
@@ -317,6 +320,22 @@ final class WebsiteCapture: ObservableObject {
     func jsonRequest(_ path: String, _ value: [String: Any]) async throws -> [String: Any] {
         try await request(path, method: "POST", body: JSONSerialization.data(withJSONObject: value))
     }
+    func signedInAccount() async -> String? {
+        guard let result = try? await request("api/inside/whoami"),
+              result["logged_in"] as? Bool == true, let user = result["user"] as? String else { return nil }
+        let name = user.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !name.isEmpty, name.count <= 128, name.rangeOfCharacter(from:.controlCharacters) == nil else { return nil }
+        return name
+    }
+
+    var canDisconnect:Bool { !working && active.isEmpty }
+    func pauseWorkspace() {
+        automatic = false
+        folders = []
+        selectedFolder = ""
+        message = "已退出应用内网站登录，工作区自动保存已关闭"
+    }
+
     func refreshFolders() async {
         working = true; defer { working = false }
         do {

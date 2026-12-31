@@ -140,6 +140,7 @@ struct StudioSmoke {
               WebsiteCapture.directory.path.hasPrefix(home + "/") else {
             throw Failure(message:"must run with the isolated QA home")
         }
+        try await checkLogin(home:home)
         let sample = try fixture()
         let origin = ShotOrigin(kind:.area,app:"QA",captured:Date())
         let editor = ShotEditor(image:sample,marks:[],origin:origin,destination:.library,existing:false,autoCopy:false)

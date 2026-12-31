@@ -18,6 +18,7 @@ final class CaptureImport: ObservableObject {
     var onImported: ((URL) -> Void)?
     private var dismissFeedback: Task<Void, Never>?
     private var feedbackRevision = 0
+    private var incoming:[UUID:PromisedImages] = [:]
 
     func report(_ text: String, dismissAfter seconds: Double = 5) {
         dismissFeedback?.cancel()
@@ -160,6 +161,52 @@ final class CaptureImport: ObservableObject {
         return false
     }
 
+    func drop(_ board:NSPasteboard) -> Bool {
+        let count = board.changeCount
+        guard !ShotClipboard.isRestricted(board) else {
+            report("临时和私密内容不会加入同步列表")
+            return false
+        }
+        let items = board.pasteboardItems ?? []
+        let promises = NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) }
+        guard !items.isEmpty, items.contains(where:{ item in item.types.contains(where:promises.contains) }) else { return paste(board) }
+        let local = items.compactMap { $0.string(forType:.fileURL) }.compactMap { URL(string:$0) }
+        if local.count == items.count, local.allSatisfy({ $0.isFileURL && FileManager.default.fileExists(atPath:$0.path) }) {
+            guard count == board.changeCount else { report("拖入内容已变化，请重新拖入"); return false }
+            return files(local)
+        }
+        guard !local.contains(where:OriginalRecovery.excluded) else { report("这项内容仅保存在本机"); return false }
+        guard let sources = board.readObjects(forClasses:[NSFilePromiseReceiver.self],options:nil) as? [NSFilePromiseReceiver],
+              sources.count >= items.count, count == board.changeCount else {
+            report("未收到原图，请先存到访达再拖入",dismissAfter:9)
+            return false
+        }
+        return receive(sources)
+    }
+
+    @discardableResult
+    func receive(_ sources:[PromisedImageSource],timeout:Duration = .seconds(60)) -> Bool {
+        guard incoming.count < 4 else { report("正在接收其他图片，请稍后再拖入"); return false }
+        let id = UUID()
+        do {
+            let batch = try PromisedImages(sources:sources,directory:model.storage,timeout:timeout,
+                onImage:{ [weak self] bytes,title in
+                    self?.accept(bytes,name:title.isEmpty ? "拖入的图片" : title) ?? false
+                },onEnd:{ [weak self] accepted,failed in
+                    guard let self else { return }
+                    self.incoming[id] = nil
+                    if failed > 0 {
+                        let kept = accepted == 0 ? "" : "已接收 \(accepted) 张 · "
+                        self.report(kept + "\(failed) 张未收到有效原图，请先存到访达再拖入",dismissAfter:9)
+                    } else if accepted > 1 { self.report("已接收 \(accepted) 张原图，重复图片已合并") }
+                })
+            incoming[id] = batch
+            report("正在接收原图…",dismissAfter:60)
+            batch.start()
+            return true
+        } catch { report(error.localizedDescription,dismissAfter:9); return false }
+    }
+
     func choose() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.image]; panel.allowsMultipleSelection = true
@@ -188,7 +235,7 @@ final class DropView: NSView {
     override func draggingExited(_ sender: NSDraggingInfo?) { CaptureImport.shared.isDragging = false }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         CaptureImport.shared.isDragging = false
-        return CaptureImport.shared.paste(sender.draggingPasteboard)
+        return CaptureImport.shared.drop(sender.draggingPasteboard)
     }
     override func mouseDown(with event: NSEvent) {
         Self.pendingMenu?.cancel()

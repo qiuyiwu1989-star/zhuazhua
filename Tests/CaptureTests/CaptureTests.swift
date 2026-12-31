@@ -34,7 +34,9 @@ final class CaptureTests: XCTestCase {
         let defaults = UserDefaults(suiteName: UUID().uuidString)!
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [StubProtocol.self]
         let model = WebsiteCapture(storage: root, preferences: defaults,
-                                   session: URLSession(configuration: config), cookies: { [] })
+                                   session: URLSession(configuration: config), cookies: {
+                                       [HTTPCookie(properties:[.domain:"qiuyiwu.com",.path:"/",.name:"qy_session",.value:"fixture",.secure:"TRUE"])!]
+                                   })
         return (model, root, defaults)
     }
     func testLocalCopySurvivesSourceRemovalAndRestart() throws {
@@ -243,5 +245,55 @@ final class CaptureTests: XCTestCase {
         XCTAssertNil(other.records.first?.vaultError)
         XCTAssertFalse(other.records[0].requiresSync)
         XCTAssertEqual(try other.records[0].verifiedImage(),png)
+    }
+
+    func testWorkspaceDoesNotSendFilesWithoutACurrentMatchingCookie() async throws {
+        let (_,root,prefs) = try fixture()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubProtocol.self]
+        StubProtocol.handler = { _ in (200,["ok":true]) }
+        let valid = HTTPCookie(properties:[.domain:"qiuyiwu.com",.path:"/",.name:"qy_session",.value:"fixture"])!
+        let wrongPath = HTTPCookie(properties:[.domain:"qiuyiwu.com",.path:"/api/in",.name:"qy_session",.value:"fixture"])!
+        let other = HTTPCookie(properties:[.domain:"qiuyiwu.com",.path:"/",.name:"language",.value:"zh"])!
+        let cases:[([HTTPCookie],String)] = [([other],"api/inside/mine/upload"),([],"api/inside/mine/upload"),([wrongPath],"api/inside/mine/upload"),
+                                          ([valid],"api/inside/mine/../other")]
+        for (cookies,endpoint) in cases {
+            let model = WebsiteCapture(storage:root,preferences:prefs,session:URLSession(configuration:config),cookies:{ cookies })
+            do {
+                _ = try await model.request(endpoint,method:"POST",body:Data("sample".utf8))
+                XCTFail("The workspace must reject the request before sending bytes")
+            } catch { XCTAssertTrue(error is CaptureFailure) }
+        }
+    }
+
+    func testLoginCallbackAndLogoutAreLimitedToTheAppAccount() throws {
+        let url = try XCTUnwrap(URL(string:"https://qiuyiwu.com/api/inside/whoami"))
+        XCTAssertTrue(CaptureLoginModel.isAccountCallback(url))
+        for item in ["https://qiuyiwu.com/admin/login.html?next=/api/inside/whoami",
+                     "https://other.example/api/inside/whoami","http://qiuyiwu.com/api/inside/whoami",
+                     "https://qiuyiwu.com:8443/api/inside/whoami","https://example@qiuyiwu.com/api/inside/whoami"] {
+            XCTAssertFalse(CaptureLoginModel.isAccountCallback(URL(string:item)))
+        }
+        for (domain,path,name,shouldClear) in [("qiuyiwu.com","/","qy_session",true),
+                                             ("qiuyiwu.com","/","theme",false),
+                                             ("qiuyiwu.com","/admin","qy_session",false),
+                                             ("other.example","/","qy_session",false)] {
+            let cookie = try XCTUnwrap(HTTPCookie(properties:[.domain:domain,.path:path,.name:name,.value:"fixture"]))
+            XCTAssertEqual(CaptureLoginModel.isLoginCookie(cookie),shouldClear)
+        }
+    }
+
+    func testAccountBannerOnlyShowsAConfirmedPrintableIdentity() async throws {
+        let (model,_,_) = try fixture()
+        for (loggedIn,name,expected) in [(true,"  示例账号  ",Optional("示例账号")),(false,"someone",nil),
+                                        (true,"name\nnewline",nil),(true,String(repeating:"A",count:130),nil)] {
+            StubProtocol.handler = { req in
+                guard req.url?.path == "/api/inside/whoami", req.httpMethod == "GET",
+                      req.value(forHTTPHeaderField:"Authorization") == nil else { return (400,[:]) }
+                return (200,["logged_in":loggedIn,"user":name])
+            }
+            let found = await model.signedInAccount()
+            XCTAssertEqual(found,expected)
+        }
     }
 }

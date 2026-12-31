@@ -120,7 +120,7 @@ struct ScreenPermissionRow: View {
         VStack(alignment:.leading,spacing:10) {
             HStack {
                 if access.testing { ProgressView().controlSize(.small) }
-                Label(access.preflightDiffers ? "授权状态有变化，请重新检测" : state.title,
+                Label(access.preflightDiffers ? "系统预检与上次检测结果不同，请重新检测" : state.title,
                       systemImage:access.preflightDiffers ? "arrow.clockwise" : state.ready ? "checkmark.circle.fill" : "lock")
                     .foregroundStyle(access.preflightDiffers ? Color.orange : state.ready ? Color.green : state == .checking ? Color.secondary : Color.orange)
                 Spacer()

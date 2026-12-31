@@ -73,7 +73,7 @@ struct SyncOverview: View {
                     LibraryComparison(difference:item,vault:vault,notes:notes)
                 }
             Toggle("跨设备自动同步", isOn: $vault.automatic)
-                .disabled(!vault.automatic && !vault.sessionConnected)
+                .disabled(!vault.automatic && (!vault.libraryVerified || vault.validating))
             Text("开启后，同步已有和新增图片、识别文字、备注、标签、非空笔记、划线、批注和主题。临时截图、私密截图、可编辑底图和来源应用留在本机。")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             if vault.automatic {
@@ -85,7 +85,7 @@ struct SyncOverview: View {
                         .font(.callout).textSelection(.enabled)
                     Spacer()
                     Button("立即同步") { Task { await LibrarySync.shared.run(manual:true) } }
-                        .disabled(vault.checkingLibrary || vault.connecting || vault.busy || notes.busy)
+                        .disabled(vault.checkingLibrary || vault.validating || vault.busy || notes.busy)
                 }
             }
             if !model.syncReadable || !notes.syncReadable {
@@ -205,7 +205,7 @@ struct SyncOverview: View {
                     Button("验证旧连接") { vault.checkConnection() }
                     if vault.deviceVerified { Button("导出连接文件…") { vault.exportConnection() } }
                 }
-            }.disabled(vault.connecting || vault.busy)
+            }.disabled(vault.validating || vault.busy)
             Text("旧连接仅用于收件箱。跨设备同步请在爪爪里登录网站。")
                 .font(.caption).foregroundStyle(.secondary)
         }
@@ -218,32 +218,52 @@ struct SyncOverview: View {
                     .font(.title2).foregroundStyle(statusColor)
                 VStack(alignment:.leading,spacing:4) {
                     Text(vault.connectionTitle).font(.headline)
+                    if let account = vault.accountName {
+                        Label(account,systemImage:"person.crop.circle")
+                            .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                    }
                     Text(connectionHint).font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal:false,vertical:true)
                 }
                 Spacer()
-                if vault.connecting { ProgressView().controlSize(.small) }
+                if vault.validating { ProgressView().controlSize(.small) }
                 if !vault.sessionConnected {
                     Button(vault.needsLogin ? "重新登录" : "登录网站") { CaptureSettings.shared.login() }
-                        .buttonStyle(.borderedProminent).disabled(vault.connecting)
+                        .buttonStyle(.borderedProminent).disabled(vault.validating)
+                } else {
+                    Button("账号…") { CaptureSettings.shared.login() }.disabled(vault.validating || vault.checkingLibrary)
                 }
-                Button("验证连接") { Task {
-                    if await vault.connectWebsite(), vault.automatic { await LibrarySync.shared.run(manual:true) }
-                } }.disabled(vault.connecting || vault.checkingLibrary)
+                Button("验证连接") { Task { await LibrarySync.shared.verifyConnection() } }
+                    .disabled(vault.validating || vault.checkingLibrary)
+                    .help(vault.automatic ? "验证网站账号和个人库，立即同步" : "只读取权限和个人库清单，不上传或合并资料")
                 Button("打开收件箱") { vault.openInbox() }
+            }
+            if let issue = vault.accessIssue {
+                Text(issue).font(.callout).foregroundStyle(.orange).textSelection(.enabled)
             }
             if !vault.connectionMessage.isEmpty && (!vault.sessionConnected || vault.hasDeviceCredential) {
                 Text(vault.connectionMessage).font(.callout).textSelection(.enabled)
             }
-        }.padding(.vertical,3)
+        }.padding(.vertical,3).task(id:vault.sessionConnected) {
+            if vault.sessionConnected && vault.accountName == nil && !vault.validating {
+                await vault.refreshAccount(model)
+            }
+        }
     }
 
     private var statusColor: Color {
+        if vault.accessIssue != nil { return .orange }
         if !vault.automatic { return .secondary }
         if vault.needsLogin || vault.libraryIssue != nil { return .orange }
         return vault.libraryVerified ? .green : .accentColor
     }
     private var connectionHint: String {
-        if !vault.automatic { return "自动同步已暂停，采集继续保存在本机" }
+        if !vault.automatic {
+            if let date = vault.accessCheckedAt {
+                return "已暂停同步 · \(date.formatted(date:.omitted,time:.standard)) 验证通过"
+            }
+            return "自动同步已暂停，验证连接不会上传本机资料"
+        }
         if vault.needsLogin { return "登录后自动继续，本机记录仍保留" }
         if vault.libraryIssue != nil { return "部分内容尚未核对，请查看下方详情" }
         if let date = vault.lastChecked, vault.libraryVerified {

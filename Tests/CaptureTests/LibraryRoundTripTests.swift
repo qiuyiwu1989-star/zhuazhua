@@ -54,8 +54,13 @@ private final class ReplicaServer {
         lock.lock()
         defer { lock.unlock() }
         guard let url = request.url, url.scheme == "https", url.host == "qiuyiwu.com",
-              url.path.hasPrefix("/api/zhuazhua/"), request.value(forHTTPHeaderField:"Cookie")?.hasPrefix("session=fixture") == true
+              request.value(forHTTPHeaderField:"Cookie")?.hasPrefix("qy_session=fixture") == true
         else { throw URLError(.badURL) }
+        if url.path == "/api/inside/whoami", request.httpMethod == "GET" {
+            events.append("GET whoami")
+            return (200,Data(#"{"logged_in":true,"user":"demo-account"}"#.utf8))
+        }
+        guard url.path.hasPrefix("/api/zhuazhua/") else { throw URLError(.badURL) }
         let path = String(url.path.dropFirst("/api/zhuazhua/".count))
         let post = request.httpMethod == "POST"
         events.append((post ? "POST " : "GET ") + path)
@@ -132,7 +137,7 @@ private final class ReplicaServer {
             config.protocolClasses = [ReplicaTransport.self]
             session = URLSession(configuration:config)
             let cookieSource:() async -> [HTTPCookie] = { [jar] in
-                [HTTPCookie(properties:[.domain:"qiuyiwu.com",.path:"/",.name:"session",.value:jar.value,.secure:"TRUE"])!]
+                [HTTPCookie(properties:[.domain:"qiuyiwu.com",.path:"/",.name:"qy_session",.value:jar.value,.secure:"TRUE"])!]
             }
             vault = VaultSync(preferences:prefs,session:session,deviceURL:root.appendingPathComponent("empty"),cookies:cookieSource)
             images = WebsiteCapture(storage:root,preferences:prefs,session:session,cookies:cookieSource)
@@ -438,5 +443,86 @@ private final class ReplicaServer {
         let next = try XCTUnwrap(b.vault.differences.first)
         XCTAssertEqual(next.fields(next.cloud.value)[1],"云端三版")
         XCTAssertEqual(next.cloud.rev,3)
+    }
+
+    func testPausedVerificationReadsAccountAndLibraryWithoutLocalMergeOrPublication() async throws {
+        let (server,a,b) = fixture()
+        XCTAssertTrue(b.notes.create("另一台 Mac 的笔记"))
+        try await b.cycle()
+        let baseline = server.requests.count
+        a.vault.automatic = false
+        _ = try a.images.store(png(0.4),source:nil,name:"草图.png",origin:nil,allowAutomatic:false)
+        XCTAssertTrue(a.notes.create("本机草稿"))
+        let before = a.notes.records
+        let verified = await a.sync.verifyConnection()
+        XCTAssertTrue(verified)
+        XCTAssertEqual(a.vault.accountName,"demo-account")
+        XCTAssertFalse(a.vault.automatic)
+        XCTAssertTrue(a.vault.libraryVerified)
+        XCTAssertNotNil(a.vault.accessCheckedAt)
+        XCTAssertNil(a.vault.lastChecked)
+        XCTAssertEqual(Array(server.requests.dropFirst(baseline)),["GET metrics","GET whoami","GET library"])
+        XCTAssertEqual(a.notes.records,before)
+        XCTAssertNil(a.images.records.first?.vaultSyncedAt)
+        XCTAssertFalse(FileManager.default.fileExists(atPath:a.home.appendingPathComponent("sync-base.json").path))
+        a.vault.automatic = true
+        try await a.cycle()
+        XCTAssertEqual(a.notes.records.count,2)
+        XCTAssertNotNil(a.images.records.first?.vaultSyncedAt)
+    }
+
+    func testPausedVerificationSeparatesNetworkErrorAndAuthorizationAndClearsStaleIdentity() async throws {
+        let (server,a,_) = fixture()
+        a.vault.automatic = false
+        server.failLibrary(-1)
+        var connected = await a.sync.verifyConnection()
+        XCTAssertFalse(connected)
+        XCTAssertFalse(a.vault.libraryVerified)
+        XCTAssertNotNil(a.vault.accessIssue)
+        XCTAssertTrue(a.vault.sessionConnected)
+        XCTAssertFalse(a.vault.needsLogin)
+        for code in [403,401] {
+            server.failLibrary(code)
+            connected = await a.sync.verifyConnection()
+            XCTAssertFalse(connected)
+            XCTAssertTrue(a.vault.needsLogin)
+            XCTAssertFalse(a.vault.sessionConnected)
+            XCTAssertNil(a.vault.accountName)
+            XCTAssertTrue(a.vault.connectionMessage.contains(code == 403 ? "权限" : "过期"))
+        }
+        server.failLibrary(0)
+        connected = await a.sync.verifyConnection()
+        XCTAssertTrue(connected)
+        XCTAssertNil(a.vault.accessIssue)
+        XCTAssertEqual(a.vault.accountName,"demo-account")
+        a.changeSession()
+        await a.vault.refreshAccount(a.images)
+        XCTAssertNil(a.vault.accountName)
+        XCTAssertFalse(a.vault.libraryVerified)
+        XCTAssertTrue(server.writes.isEmpty)
+    }
+
+    func testExplicitSignOutPausesBothPathsAndKeepsAllLocalRecords() async throws {
+        let (server,a,_) = fixture()
+        let ok = await a.sync.verifyConnection()
+        XCTAssertTrue(ok)
+        a.images.selectedFolder = "old-folder"
+        a.images.automatic = true
+        XCTAssertTrue(a.notes.create("本机草稿"))
+        _ = try a.images.store(png(0.7),source:nil,name:"保留.png",origin:nil,allowAutomatic:false)
+        a.images.pauseWorkspace()
+        a.vault.didSignOut()
+        try await a.cycle()
+        XCTAssertFalse(a.images.automatic)
+        XCTAssertTrue(a.images.selectedFolder.isEmpty)
+        XCTAssertFalse(a.vault.automatic)
+        XCTAssertNil(a.vault.accountName)
+        XCTAssertNil(a.vault.accessCheckedAt)
+        XCTAssertFalse(a.vault.libraryVerified)
+        XCTAssertFalse(a.vault.sessionConnected)
+        XCTAssertNil(a.vault.lastChecked)
+        XCTAssertEqual(a.notes.records.count,1)
+        XCTAssertTrue(a.images.records.first?.originalAvailable == true)
+        XCTAssertTrue(server.writes.isEmpty)
     }
 }
