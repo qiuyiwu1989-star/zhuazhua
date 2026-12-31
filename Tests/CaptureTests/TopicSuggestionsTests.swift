@@ -5,17 +5,17 @@ final class TopicSuggestionsTests: XCTestCase {
     private let memory = ResearchTopic(id: "m", name: "个人记忆")
     private let teaching = ResearchTopic(id: "t", name: "AI 教育")
 
-    private func quote(_ text: String, note: String = "") -> LibraryItem {
+    private func quote(_ text: String, note: String = "") -> Tendedero.LibraryItem {
         .quote(Highlight(text: text, note: note, source: "Codex"))
     }
 
-    private func image(_ text: String, tags: String = "") -> LibraryItem {
+    private func image(_ text: String, tags: String = "") -> Tendedero.LibraryItem {
         .picture(CaptureRecord(id: "photo", source: "/Users/个人记忆/AI 教育", file: "/tmp/个人记忆.png",
                                name: "/tmp/个人记忆.png", created: Date(), tags: tags, ocrText: text))
     }
 
-    private func best(_ item: LibraryItem, topics: [ResearchTopic]? = nil,
-                      samples: [LibraryItem] = [], groups: [String:Set<String>] = [:]) -> TopicSuggestion? {
+    private func best(_ item: Tendedero.LibraryItem, topics: [ResearchTopic]? = nil,
+                      samples: [Tendedero.LibraryItem] = [], groups: [String:Set<String>] = [:]) -> TopicSuggestion? {
         TopicSuggestions.best(for: item, topics: topics ?? [memory, teaching], membership: groups,
                               catalog: [item] + samples)
     }

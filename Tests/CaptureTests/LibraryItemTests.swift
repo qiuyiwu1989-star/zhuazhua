@@ -2,7 +2,7 @@ import XCTest
 @testable import Tendedero
 
 final class LibraryItemTests: XCTestCase {
-    private func sample() -> [LibraryItem] {
+    private func sample() -> [Tendedero.LibraryItem] {
         let context = QuoteContext(threadID: "private-thread", messageID: "private-message",
                                    title: "教育", role: "assistant", question: "怎样评价学生？",
                                    message: "不要外带的上下文", timestamp: nil)
