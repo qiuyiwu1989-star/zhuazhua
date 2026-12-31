@@ -56,13 +56,25 @@ final class VaultSync: ObservableObject {
     @Published var checkingLibrary = false
     @Published var lastChecked: Date?
     @Published var libraryIssue: String?
-    @Published var changeConflicts = 0
+    @Published var differences:[LibraryDifference] = []
+    var changeConflicts:Int { differences.count }
+    @Published var reviewNotice:String?
+    @Published var reviewBackup:URL?
     @Published var downloadFailures = 0
     @Published var remainingChanges = 0
     @Published private(set) var deviceVerified = false
     @Published private(set) var needsLogin = false
     @Published private(set) var libraryVerified = false
     private var sessionRetry = ImageRetrySchedule()
+    // A website session can change in the WebKit window while queues are active.
+    // Bind the successful check to that session in memory, never to a saved password.
+    private var websiteSession:Data?
+    private static func identity(_ cookies:[HTTPCookie]) throws -> Data {
+        let request = try CaptureAuthorization.request(connectionCheckURL,token:nil,cookies:cookies)
+        guard let field = request.value(forHTTPHeaderField:"Cookie") else { throw URLError(.userAuthenticationRequired) }
+        let parts = field.components(separatedBy:";").map { $0.trimmingCharacters(in:.whitespaces) }.sorted()
+        return Data(SHA256.hash(data:Data(parts.joined(separator:";").utf8)))
+    }
     private var authRevision = 0
     private(set) var automaticRevision = 0
     @Published var message = "原图保留在本地，同步后可在知行档案查看"
@@ -108,6 +120,8 @@ final class VaultSync: ObservableObject {
     }
     func invalidateWebsite(_ reason:String) {
         authRevision += 1
+        automaticRevision += 1
+        websiteSession = nil
         sessionConnected = false
         libraryVerified = false
         needsLogin = true
@@ -156,6 +170,12 @@ final class VaultSync: ObservableObject {
                 return false
             }
             try validateConnection(data, response)
+            let identity = try Self.identity(cookies)
+            if let previous = websiteSession, previous != identity {
+                automaticRevision += 1
+                libraryVerified = false
+            }
+            websiteSession = identity
             sessionConnected = true
             needsLogin = false
             sessionRetry.clear("session")
@@ -166,6 +186,8 @@ final class VaultSync: ObservableObject {
             if !sent { invalidateWebsite("请在爪爪内登录，已保留本机内容") }
             else {
                 sessionRetry.failed("session")
+                websiteSession = nil
+                automaticRevision += 1
                 sessionConnected = false
                 libraryVerified = false
                 needsLogin = false
@@ -192,9 +214,15 @@ final class VaultSync: ObservableObject {
             guard !token.isEmpty else { throw CaptureFailure(message:"旧连接文件为空，请重新验证") }
             return try CaptureAuthorization.request(url,token:token,cookies:[])
         }
+        let revision = authRevision
         let cookies = await cookieSource()
-        do { return try CaptureAuthorization.request(url,token:nil,cookies:cookies) }
-        catch {
+        guard revision == authRevision else { throw CancellationError() }
+        do {
+            if let websiteSession, try Self.identity(cookies) != websiteSession {
+                throw CaptureFailure(message:"登录会话已变更，请重新验证个人库连接")
+            }
+            return try CaptureAuthorization.request(url,token:nil,cookies:cookies)
+        } catch {
             if url.host == "qiuyiwu.com" { invalidateWebsite(error.localizedDescription) }
             throw error
         }
@@ -313,7 +341,7 @@ final class VaultSync: ObservableObject {
 
     func enqueue(_ ids:[String], model:WebsiteCapture, automaticRequest:Bool = false, forceRetry:Bool = false, completion:((Bool) -> Void)? = nil) {
         guard !ids.isEmpty, !automaticRequest || automatic else { return }
-        if automaticRequest && (needsLogin || (self === Self.shared && !libraryVerified)) { return }
+        if automaticRequest && (needsLogin || !sessionConnected || !libraryVerified) { return }
         let requested = Set(ids)
         let eligible = Set(model.records.compactMap { record -> String? in
             guard requested.contains(record.id), record.remoteConflict == nil, record.originalAvailable else { return nil }
@@ -345,7 +373,7 @@ final class VaultSync: ObservableObject {
             while let id = pending.first {
                 let requestedManually = manual.remove(id) != nil
                 pending.remove(id)
-                guard requestedManually || (automatic && !needsLogin) else {
+                guard requestedManually || (automatic && libraryVerified && sessionConnected && !needsLogin) else {
                     let callbacks = completions.removeValue(forKey:id) ?? []
                     for callback in callbacks { callback(false) }
                     continue
@@ -445,11 +473,11 @@ final class VaultSync: ObservableObject {
             let bytes = try await Task.detached { try record.verifiedImage() }.value
             let digest = record.id
             let body = try await Task.detached { try Self.payload(record,image:bytes) }.value
-            var request = try await authorizedRequest(URL(string: "https://qiuyiwu.com/api/zhuazhua/captures")!)
+            var request = try await authorizedRequest(URL(string: "https://qiuyiwu.com/api/zhuazhua/captures")!,websiteOnly:automaticRequest)
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = body
-            if automaticRequest && (!allowsAutomatic(revision) || needsLogin) { return false }
+            if automaticRequest && (!allowsAutomatic(revision) || !libraryVerified || !sessionConnected || needsLogin) { return false }
             guard let current = model.records.first(where:{ $0.id == id }), current.remoteConflict == nil,
                   current.remoteStamp == record.remoteStamp else { return false }
             message = "正在同步 · " + record.name

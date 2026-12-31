@@ -80,6 +80,10 @@ import XCTest
     func testFailedImageAutomaticBackoffAndImmediateManualRetry() async throws {
         let f = try fixture(automatic:true)
         let digest = f.row.id
+        StubProtocol.handler = { _ in (200,["days":7,"items":[]]) }
+        let connected = await f.vault.connectWebsite()
+        XCTAssertTrue(connected)
+        f.vault.didVerifyLibrary()
         var count = 0
         StubProtocol.handler = { request in
             guard request.httpMethod == "POST", request.url?.path == "/api/zhuazhua/captures",
@@ -364,7 +368,6 @@ import XCTest
     func testChangingAutoSyncWhilePreparingRequestDoesNotUpload() async throws {
         let f = try fixture(automatic:true)
         var count = 0
-        StubProtocol.handler = { _ in count += 1; return (500,[:]) }
         let prefs = UserDefaults(suiteName: UUID().uuidString)!
         prefs.set(true,forKey:"vaultAutomatic")
         let config = URLSessionConfiguration.ephemeral
@@ -378,6 +381,12 @@ import XCTest
             try? await Task.sleep(for:.milliseconds(100))
             return [cookie]
         })
+        StubProtocol.handler = { _ in (200,["days":7,"items":[]]) }
+        let connected = await vault.connectWebsite()
+        XCTAssertTrue(connected)
+        vault.didVerifyLibrary()
+        inProgress = false
+        StubProtocol.handler = { _ in count += 1; return (500,[:]) }
         vault.enqueue([f.row.id],model:f.model,automaticRequest:true)
         for _ in 0..<100 where !inProgress { try await Task.sleep(for:.milliseconds(10)) }
         XCTAssertTrue(inProgress)

@@ -125,6 +125,7 @@ struct HighlightDisk {
 
 @MainActor final class HighlightLibrary: ObservableObject {
     static let shared = HighlightLibrary()
+    var markRemoval: ((String) -> Void)?
     @Published private(set) var items = [Highlight]()
     @Published private(set) var matching = Set<String>()
     @Published var error = ""
@@ -206,7 +207,7 @@ struct HighlightDisk {
             _ = try disk.read(file)
             try FileManager.default.trashItem(at: file, resultingItemURL: nil)
             items.removeAll { $0.id == id }
-            if self === Self.shared { LibrarySync.shared.mark("quote:"+id) }
+            markRemoval?("quote:"+id)
             return true
         } catch { self.error = "无法移到废纸篓"; return false }
     }

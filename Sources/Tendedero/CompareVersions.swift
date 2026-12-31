@@ -78,3 +78,31 @@ struct PictureComparison:View {
         dismiss()
     }
 }
+
+struct LibraryComparison:View {
+    let difference:LibraryDifference
+    @ObservedObject var vault:VaultSync
+    @ObservedObject var notes:Notes
+    @Environment(\.dismiss) private var dismiss
+    @State private var error:String?
+
+    var body:some View {
+        let current = vault.differences.contains(difference)
+        let busy = vault.checkingLibrary || notes.busy
+        CompareVersions(title:difference.summary,local:difference.fields(difference.local),
+                        cloud:difference.fields(difference.cloud.value),labels:difference.labels,
+                        explanation:error ?? (!current ? "内容已改变，请关闭后重新核对。" :
+                            busy ? "两端正在核对，完成后可选择版本。" :
+                            "确认前会在本机备份两份内容。选用本机版本后，将按同步设置提交。")) {
+            Button("采用云端版本") { choose(true) }.disabled(!current || busy)
+            Button("采用本机版本") { choose(false) }.disabled(!current || busy)
+        }
+    }
+    private func choose(_ useCloud:Bool) {
+        do {
+            try LibrarySync.shared.resolve(difference,useCloud:useCloud)
+            dismiss()
+            if vault.automatic { Task { await LibrarySync.shared.run(manual:true) } }
+        } catch { self.error = error.localizedDescription }
+    }
+}

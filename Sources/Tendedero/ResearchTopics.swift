@@ -28,6 +28,7 @@ struct ResearchProgress: Codable, Equatable {
 @MainActor
 final class ResearchTopics: ObservableObject {
     static let shared = ResearchTopics()
+    var markRemoval: ((String) -> Void)?
     @Published private(set) var topics: [ResearchTopic] = []
     @Published private(set) var favorites: Set<String> = []
     @Published private(set) var memberships: [String: Set<String>] = [:]
@@ -38,6 +39,9 @@ final class ResearchTopics: ObservableObject {
     private struct State: Codable, Equatable {
         var version = 1
         var topics: [ResearchTopic] = []
+        // A display suffix distinguishes homonyms. Never rename another Mac's
+        // original or merge evidence just because the titles match.
+        var originalNames: [String:String]? = nil
         var favorites: Set<String> = []
         var memberships: [String: Set<String>] = [:]
         var lastScope = "all"
@@ -140,7 +144,10 @@ final class ResearchTopics: ObservableObject {
         guard let i = topics.firstIndex(where: { $0.id == id }) else { return fail("找不到这个主题") }
         guard let name = uniqueName(name, excluding: id) else { return false }
         var next = state
+        if next.topics[i].name == name { return true }
         next.topics[i].name = name
+        next.originalNames?[id] = nil
+        distinguishNames(&next)
         return save(next)
     }
 
@@ -148,6 +155,8 @@ final class ResearchTopics: ObservableObject {
         guard topics.contains(where: { $0.id == id }) else { return fail("找不到这个主题") }
         var next = state
         next.topics.removeAll { $0.id == id }
+        next.originalNames?[id] = nil
+        distinguishNames(&next)
         for (key, ids) in memberships where ids.contains(id) {
             next.memberships[key] = ids.count == 1 ? nil : ids.subtracting([id])
         }
@@ -156,7 +165,7 @@ final class ResearchTopics: ObservableObject {
             next.lastSelection = nil
         }
         guard save(next) else { return false }
-        if self === Self.shared { LibrarySync.shared.mark("topic:"+id) }
+        markRemoval?("topic:"+id)
         return true
     }
 
@@ -263,7 +272,44 @@ final class ResearchTopics: ObservableObject {
 }
 extension ResearchTopics {
     var syncReadable: Bool { readable }
+    var syncTopics:[ResearchTopic] {
+        topics.map { topic in
+            var value = topic
+            value.name = state.originalNames?[topic.id] ?? topic.name
+            func syncProgress(_ progress:ResearchProgress) -> ResearchProgress {
+                var item = progress
+                if let key = item.evidenceID, !Merge.validKey("star:"+key) { item.evidenceID = nil }
+                return item
+            }
+            value.progress = value.progress.map(syncProgress)
+            value.history = value.history?.map(syncProgress)
+            return value
+        }
+    }
+    private func distinguishNames(_ next:inout State) {
+        let originals = next.topics.map { next.originalNames?[$0.id] ?? $0.name }
+        let reserved = Set(originals.map { $0.lowercased() })
+        var assigned = Set<String>()
+        var names:[String:String] = [:]
+        let order = next.topics.indices.sorted { next.topics[$0].id < next.topics[$1].id }
+        for i in order {
+            let raw = originals[i]
+            var name = raw
+            if assigned.contains(raw.lowercased()) {
+                names[next.topics[i].id] = raw
+                var n = 2
+                repeat {
+                    name = raw + "（同名 \(n)）"
+                    n += 1
+                } while reserved.contains(name.lowercased()) || assigned.contains(name.lowercased())
+            }
+            next.topics[i].name = name
+            assigned.insert(name.lowercased())
+        }
+        next.originalNames = names.isEmpty ? nil : names
+    }
     func receive(_ key:String, _ value:String) throws {
+        guard Merge.validKey(key) else { throw CocoaError(.fileReadCorruptFile) }
         var n = state
         let parts = key.components(separatedBy:":")
         let id = parts[1]
@@ -274,8 +320,10 @@ extension ResearchTopics {
             }
             let t = try decodeSync(ResearchTopic.self,value)
             guard t.id == id else { throw CocoaError(.fileReadCorruptFile) }
-            n.topics.removeAll{$0.id == id}
-            n.topics.append(t)
+            n.originalNames?[id] = nil
+            if let i = n.topics.firstIndex(where:{$0.id == id}) { n.topics[i] = t }
+            else { n.topics.append(t) }
+            distinguishNames(&n)
         } else if parts[0] == "star" {
             let k = String(key.dropFirst(5))
             if value.isEmpty { n.favorites.remove(k) } else { n.favorites.insert(k) }

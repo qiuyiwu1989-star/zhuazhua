@@ -72,6 +72,12 @@ struct StudioSmoke {
         missing.state = "待重试"
         model.records = [local,missing]
         model.page = 1
+        let q = Highlight(text:"这张照片里有什么值得留下来的？",note:"把观察写在旁边，保留原来的画面。",source:"观察笔记")
+        var updated = q
+        updated.note = "先描述看到的细节，再写自己的判断。"
+        let change = try LibraryDifference(key:"quote:"+q.id,local:encodeSync(q),base:nil,
+                                            cloud:Revision(rev:2,value:encodeSync(updated)))
+        VaultSync.shared.differences = [change]
         let window = NSWindow(contentRect:NSRect(x:50,y:100,width:900,height:580),styleMask:[.titled,.closable],
                               backing:.buffered,defer:false)
         window.isReleasedWhenClosed = false
@@ -95,6 +101,11 @@ struct StudioSmoke {
         window.contentView = compare
         try await Task.sleep(for:.milliseconds(150))
         try preview(compare,"compare")
+        let review = NSHostingView(rootView:LibraryComparison(difference:change,vault:.shared,notes:.shared))
+        window.contentView = review
+        try await Task.sleep(for:.milliseconds(180))
+        try preview(review,"review")
+        VaultSync.shared.differences = []
         let lookup = NSHostingView(rootView:OriginalRecoveryView(model:model))
         window.contentView = lookup
         window.setContentSize(CGSize(width:540,height:390))

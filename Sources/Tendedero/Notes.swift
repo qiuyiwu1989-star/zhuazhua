@@ -26,6 +26,7 @@ struct TextNote: Codable, Identifiable, Equatable {
 @MainActor
 final class Notes: ObservableObject {
     static let shared = Notes()
+    var markRemoval: ((String) -> Void)?
     @Published var records: [TextNote] = []
     @Published var selected: String?
     @Published var message = "开启自动同步后，非空笔记会同步至知行档案"
@@ -37,6 +38,8 @@ final class Notes: ObservableObject {
     private let ledger: LocalLedger
     @Published private(set) var unsavedChanges = false
     var syncReadable: Bool { readable && !unsavedChanges }
+    var attachmentSource: ((String) -> CaptureRecord?)?
+    func attachmentURL(_ digest:String) -> URL { attachmentDirectory.appendingPathComponent(digest + ".png") }
     private var attachmentDirectory: URL { ledger.url.deletingLastPathComponent().appendingPathComponent("note-attachments", isDirectory: true) }
     static func localAttachment(_ digest: String) -> URL { WebsiteCapture.directory.appendingPathComponent("note-attachments", isDirectory: true).appendingPathComponent(digest + ".png") }
     private let credentialURL: URL?
@@ -152,7 +155,7 @@ final class Notes: ObservableObject {
         records[i].wantsSync = false
         guard persist() else { records[i] = before; return false }
         pending.remove(id)
-        if !trashed && !fromCloud && self === Self.shared { LibrarySync.shared.mark("trash:"+id) }
+        if !trashed && !fromCloud { markRemoval?("trash:"+id) }
         if selected == id { selected = nil }
         if !fromCloud { message = trashed ? "已移入回收站，可恢复" : "笔记已恢复" }
         return true
@@ -378,7 +381,7 @@ final class Notes: ObservableObject {
             if let validation = Self.validationError(note) { errorCode = "validation"; throw CaptureFailure(message: validation) }
             for digest in note.attachments {
                 guard allowed(), records.first(where:{ $0.id == id })?.modifiedAt == note.modifiedAt else { return }
-                let record = self === Self.shared ? WebsiteCapture.shared.records.first(where: { $0.id == digest }) : nil
+                let record = attachmentSource?(digest)
                 if record?.vaultSyncedAt != nil { continue }
                 let local = attachmentDirectory.appendingPathComponent(digest + ".png")
                 let file = FileManager.default.fileExists(atPath: local.path) ? local : record.map { URL(fileURLWithPath: $0.file) }

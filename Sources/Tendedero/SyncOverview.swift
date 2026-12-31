@@ -53,6 +53,7 @@ struct SyncOverview: View {
     @ObservedObject var notes: Notes
     @ObservedObject var highlights: HighlightLibrary
     @State private var showingRecovery = false
+    @State private var reviewing:LibraryDifference?
 
     var body: some View {
         let grouped = Dictionary(grouping: model.records) { vault.syncState(for: $0) }
@@ -68,6 +69,9 @@ struct SyncOverview: View {
         Section("知行档案 · 个人资料库") {
             connection
                 .sheet(isPresented:$showingRecovery) { OriginalRecoveryView(model:model) }
+                .sheet(item:$reviewing) { item in
+                    LibraryComparison(difference:item,vault:vault,notes:notes)
+                }
             Toggle("跨设备自动同步", isOn: $vault.automatic)
                 .disabled(!vault.automatic && !vault.sessionConnected)
             Text("开启后，同步已有和新增图片、识别文字、备注、标签、非空笔记、划线、批注和主题。临时截图、私密截图、可编辑底图和来源应用留在本机。")
@@ -107,6 +111,32 @@ struct SyncOverview: View {
                 issue("有 \(differentNotes.count) 篇笔记的修改不同",icon:"doc.on.doc",action:"核对笔记") {
                     notes.show(id:first.id)
                 }
+            }
+            if !vault.differences.isEmpty {
+                HStack {
+                    Label("\(vault.changeConflicts) 处资料修改不同",systemImage:"arrow.triangle.branch")
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    if vault.differences.count == 1, let item = vault.differences.first {
+                        Button("核对" + item.kind) { reviewing = item }
+                    } else {
+                        Menu("逐项核对") {
+                            ForEach(vault.differences) { item in
+                                Button(item.summary) { reviewing = item }
+                            }
+                        }.fixedSize()
+                    }
+                }
+            }
+            if let message = vault.reviewNotice, let url = vault.reviewBackup {
+                HStack {
+                    Text(message).font(.callout)
+                    Spacer()
+                    Button("显示两份备份") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                }
+            }
+            if vault.remainingChanges > 0 {
+                Text("还有 \(vault.remainingChanges) 条资料留在本机等待同步。").font(.callout)
             }
             if let first = missing.first {
                 HStack {
@@ -201,7 +231,7 @@ struct SyncOverview: View {
     private var connectionHint: String {
         if !vault.automatic { return "自动同步已暂停，采集继续保存在本机" }
         if vault.needsLogin { return "登录后自动继续，本机记录仍保留" }
-        if vault.libraryIssue != nil { return "连接中断，稍后自动重试" }
+        if vault.libraryIssue != nil { return "部分内容尚未核对，请查看下方详情" }
         if let date = vault.lastChecked, vault.libraryVerified {
             return "上次核对 " + date.formatted(date:.abbreviated,time:.standard)
         }
