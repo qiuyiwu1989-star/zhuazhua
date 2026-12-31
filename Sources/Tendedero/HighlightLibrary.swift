@@ -140,6 +140,14 @@ struct HighlightDisk {
         disk = HighlightDisk(folder: folder)
         archiveHome = home
     }
+    func loadRestoredRecords() throws {
+        let resume = monitor != nil
+        pendingReload?.cancel()
+        monitor?.cancel()
+        monitor = nil
+        if resume { start() } else { reload(resolve:false) }
+        guard error.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+    }
     func start() {
         reload()
         guard monitor == nil else { return }

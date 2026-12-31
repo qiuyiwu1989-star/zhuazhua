@@ -53,6 +53,7 @@ struct SyncOverview: View {
     @ObservedObject var notes: Notes
     @ObservedObject var highlights: HighlightLibrary
     @State private var showingRecovery = false
+    @State private var showingBackup = false
     @State private var reviewing:LibraryDifference?
 
     var body: some View {
@@ -69,6 +70,9 @@ struct SyncOverview: View {
         Section("知行档案 · 个人资料库") {
             connection
                 .sheet(isPresented:$showingRecovery) { OriginalRecoveryView(model:model) }
+                .sheet(isPresented:$showingBackup) {
+                    LibraryBackupView(model:model,notes:notes,highlights:highlights,topics:.shared,vault:vault,backup:model.backup)
+                }
                 .sheet(item:$reviewing) { item in
                     LibraryComparison(difference:item,vault:vault,notes:notes)
                 }
@@ -89,7 +93,7 @@ struct SyncOverview: View {
                 }
             }
             if !model.syncReadable || !notes.syncReadable {
-                Label("本机记录读写异常，已停止相关写入。请先备份本机资料。",systemImage:"exclamationmark.triangle")
+                Label("本机记录读写异常，已停止相关写入。请先保留草稿及整个本机资料目录。",systemImage:"exclamationmark.triangle")
                     .foregroundStyle(.orange)
             }
         }
@@ -101,6 +105,7 @@ struct SyncOverview: View {
                 Label("\(highlights.items.count) 条划线",systemImage:"highlighter")
                 Spacer()
                 Button("全部图片") { model.showRecords(.all,first:model.records.first?.id) }
+                BackupButton(backup:model.backup,open:{ showingBackup = true })
             }
             HStack {
                 if let count = model.auditProgress {

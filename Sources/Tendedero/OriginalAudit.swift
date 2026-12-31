@@ -61,8 +61,8 @@ enum OriginalAudit {
         return item.status
     }
     static func inspect(_ row:CaptureRecord, directory:URL, force:Bool = false) -> Status {
-        if !force, let status = cached(row) { return status }
         guard row.belongs(to:directory) else { return .unreadable }
+        if !force, let status = cached(row) { return status }
         guard let stamp = Stamp(row.file) else {
             var item = stat()
             return lstat(row.file,&item) != 0 && errno == ENOENT ? .missing : .unreadable

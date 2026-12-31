@@ -11,7 +11,7 @@ import tempfile
 SUITES = ("HighlightLibraryTests", "QuoteArchiveTests", "QuoteSelectionTests",
           "ShortcutTests", "ResearchTopicTests", "LibraryItemTests",
           "TopicSuggestionsTests", "TopicBriefTests", "ResearchReviewTests", "AppUpdateTests",
-          "LibraryRoundTripTests", "ShotStorageTests", "ShotDrawingTests", "ShotSyncTests", "OCRTests", "CaptureAuthorizationTests", "CaptureTests", "NotesTests", "NoteFormattingTests")
+          "LibraryRoundTripTests", "LibraryBackupTests", "ShotStorageTests", "ShotDrawingTests", "ShotSyncTests", "OCRTests", "CaptureAuthorizationTests", "CaptureTests", "NotesTests", "NoteFormattingTests")
 TESTS = Path("Tests/CaptureTests")
 SOURCES = Path("Sources/Tendedero")
 SUPPORT = Path("scripts/qa/LibraryAssertions.swift")

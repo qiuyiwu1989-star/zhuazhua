@@ -117,6 +117,29 @@ struct StudioSmoke {
         try await Task.sleep(for:.milliseconds(120))
         try preview(lookup,"recovery")
         try check(model.records == [local,missing],"browsing versions and recovery changes nothing")
+        let backup = NSHostingView(rootView:LibraryBackupView(model:model,notes:.shared,highlights:.shared,
+            topics:.shared,vault:.shared,backup:model.backup))
+        window.contentView = backup
+        window.setContentSize(CGSize(width:552,height:430))
+        try await Task.sleep(for:.milliseconds(150))
+        try preview(backup,"backup")
+        let directory = WebsiteCapture.directory.deletingLastPathComponent().appendingPathComponent("samples")
+        try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
+        let snapshot = try LibraryBackup.Snapshot(images:model,notes:.shared,quotes:.shared,topics:.shared)
+        model.backup.start(directory,snapshot:snapshot)
+        for _ in 0..<240 where model.backup.running { try await Task.sleep(for:.milliseconds(30)) }
+        guard let copy = model.backup.result, !model.backup.running else { throw Failure(message:model.backup.status) }
+        try check(copy.manifest.summary.missingImages == [missing.id],"backup exposes a missing original")
+        model.backup.start(copy.folder,snapshot:nil)
+        for _ in 0..<240 where model.backup.running { try await Task.sleep(for:.milliseconds(30)) }
+        try check(model.backup.result?.manifest == copy.manifest,"independent backup verification")
+        try await Task.sleep(for:.milliseconds(150))
+        try preview(backup,"backup-verified")
+        let gaps = NSHostingView(rootView:MissingBackupFiles(copy:copy))
+        window.contentView = gaps
+        window.setContentSize(CGSize(width:560,height:344))
+        try await Task.sleep(for:.milliseconds(150))
+        try preview(gaps,"backup-missing")
         window.close()
     }
     static func surface(_ view:NSView) -> ShotSurface? {

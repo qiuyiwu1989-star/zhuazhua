@@ -36,7 +36,7 @@ final class ResearchTopics: ObservableObject {
     @Published private(set) var lastScope = "all"
     @Published private(set) var lastSelection: String?
 
-    private struct State: Codable, Equatable {
+    struct State: Codable, Equatable {
         var version = 1
         var topics: [ResearchTopic] = []
         // A display suffix distinguishes homonyms. Never rename another Mac's
@@ -63,7 +63,7 @@ final class ResearchTopics: ObservableObject {
     }
 
     private let ledger: URL
-    private var state = State()
+    private(set) var state = State()
     private var previousBytes: Data?
     private var readable = true
 
@@ -79,6 +79,16 @@ final class ResearchTopics: ObservableObject {
             readable = false
             self.error = "无法读取本机研究主题，已停止写入并保留原文件"
         }
+    }
+
+    func loadRestoredRecords() throws {
+        guard readable, topics.isEmpty, favorites.isEmpty, memberships.isEmpty, let data = try read() else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let loaded = try JSONDecoder().decode(State.self,from:data)
+        guard loaded.valid else { throw CocoaError(.fileReadCorruptFile) }
+        previousBytes = data
+        publish(loaded)
     }
 
     @discardableResult func create(_ name: String, including keys: [String] = []) -> String? {

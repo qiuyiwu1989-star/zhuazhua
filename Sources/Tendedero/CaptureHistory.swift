@@ -30,6 +30,15 @@ struct PictureDraft: Equatable {
 
 extension WebsiteCapture {
     func mayQuit() -> Bool {
+        if backup.running {
+            let warning = NSAlert()
+            warning.messageText = "本机备份还在进行"
+            warning.informativeText = "请等操作结束后再退出，或在「同步与存储 → 资料备份」中取消。"
+            warning.addButton(withTitle:"返回爪爪")
+            NSApp.activate(ignoringOtherApps:true)
+            warning.runModal()
+            return false
+        }
         guard let first = pictureDrafts.keys.first else { return true }
         let alert = NSAlert()
         alert.messageText = "还有 \(pictureDrafts.count) 张图片的备注未保存"

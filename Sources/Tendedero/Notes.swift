@@ -75,6 +75,12 @@ final class Notes: ObservableObject {
         }
         if changed { _ = persist() }
     }
+    func loadRestoredRecords() throws {
+        guard records.isEmpty, syncReadable, let saved = try ledger.load([TextNote].self),
+              Set(saved.map(\.id)).count == saved.count else { throw CocoaError(.fileReadCorruptFile) }
+        records = saved
+        selected = saved.first(where:{ $0.deletedAt == nil })?.id
+    }
     static func suggestTitle(_ markdown: String) -> String {
         let blocks = NoteBlock.parse(markdown)
         let heading = blocks.first { if case .heading = $0.kind { return true }; return false }

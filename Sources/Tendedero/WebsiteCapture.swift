@@ -94,6 +94,7 @@ final class WebsiteCapture: ObservableObject {
     let storage: URL
     @Published var auditReport:OriginalAudit.Report?
     @Published var auditProgress:Int?
+    let backup = BackupController()
     var auditTask:Task<Void,Never>?
     var auditID:UUID?
     private let preferences: UserDefaults
@@ -134,6 +135,22 @@ final class WebsiteCapture: ObservableObject {
                 }
             }
         } catch { ledgerReadable = false; message = "读取本地采集记录失败：\(error.localizedDescription)" }
+    }
+    func loadRestoredRecords() throws {
+        guard records.isEmpty, pictureDrafts.isEmpty, let items = try ledger.load([CaptureRecord].self),
+              Set(items.map(\.id)).count == items.count else { throw CocoaError(.fileReadCorruptFile) }
+        let rebound = items.map { item in
+            var next = item
+            next.file = storage.appendingPathComponent(item.file).path
+            next.source = next.file
+            return next
+        }
+        guard rebound.allSatisfy({ $0.belongs(to:storage) }) else { throw CocoaError(.fileReadCorruptFile) }
+        records = rebound
+        auditReport = nil
+        if ocrEnabled {
+            for image in records where image.ocrText == nil && image.originalAvailable { recognize(image.id) }
+        }
     }
     func startOCR() {
         Task { await LibrarySync.shared.run() }
